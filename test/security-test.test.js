@@ -22,6 +22,8 @@ const {
   countsOf, buildMarkdownReport, runUrlSecurityTest, parseNmapXml,
   parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
   countNucleiTemplatesFiltered,
+  scanJsSecrets, analyseImageBytes, takeoverBaseDomain,
+  detectDanglingCname, checkSubdomainTakeover,
 } = require('../src/security-test');
 
 const FIXTURE_SECRET = 'fixture-env-secret-value-12345';
@@ -137,6 +139,71 @@ test('SSRF address policy blocks private/loopback/metadata, allows public', () =
   assert.equal(isBlockedIp('169.254.169.254', { allowLocal: true }), true);
   assert.equal(isBlockedIp('8.8.8.8'), false);
   assert.equal(isBlockedIp('2606:4700:4700::1111'), false);
+});
+
+test('JS secret mining, image anomaly and dangling-CNAME helpers', async (t) => {
+  // JS secret patterns: names returned, matched value never returned.
+  const aws = 'AKIAIOSFODNN7EXAMPLE';
+  const jsHits = scanJsSecrets("const k = 'AKIAIOSFODNN7EXAMPLE';\nfetch('/x');");
+  assert.deepEqual(jsHits, ['AWS access key id']);
+  assert.ok(!JSON.stringify(jsHits).includes(aws));
+  assert.deepEqual(scanJsSecrets("const key = 'plain-value'; fetch('/x');"), []);
+  assert.deepEqual(scanJsSecrets('const ok = 1;'), []);
+  // Generic assignment is ignored when the value is a placeholder.
+  assert.deepEqual(scanJsSecrets("apiKey = 'your-api-key-here-placeholder';"), []);
+  assert.deepEqual(scanJsSecrets("apiKey = '9f8e7d6c5b4a3f2e1d0c';"), ['Hard-coded API key/secret assignment']);
+
+  // Image analysis: clean PNG has no anomaly; appended ZIP/trailing data does.
+  const cleanPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+  assert.deepEqual(analyseImageBytes(cleanPng), []);
+  const polyglot = Buffer.concat([cleanPng, Buffer.from('PK\x03\x04' + 'x'.repeat(40))]);
+  const anomalies = analyseImageBytes(polyglot);
+  assert.ok(anomalies.some((a) => /after the PNG IEND chunk/.test(a)), anomalies.join('; '));
+  assert.ok(anomalies.some((a) => /ZIP archive signature/.test(a)), anomalies.join('; '));
+  assert.ok(!anomalies.join(' ').includes('xxxx'), 'image content leaked into anomalies');
+  assert.deepEqual(analyseImageBytes(Buffer.from('not an image')), []);
+
+  // Dangling CNAME: takeover-prone target that does not resolve is dangling.
+  assert.equal(takeoverBaseDomain('www.shop.example.com'), 'shop.example.com');
+  assert.equal(takeoverBaseDomain('shop.example.com'), 'example.com');
+  assert.equal(takeoverBaseDomain('localhost'), 'localhost');
+  const dangling = await detectDanglingCname('dev.example.com', {
+    resolveCname: async () => ['dangling-app.herokuapp.com.'],
+    resolveA: async () => { const e = new Error('nx'); e.code = 'ENOTFOUND'; throw e; },
+  });
+  assert.deepEqual(dangling, {
+    fqdn: 'dev.example.com', target: 'dangling-app.herokuapp.com',
+    service: 'Heroku', dangling: true,
+  });
+  const alive = await detectDanglingCname('api.example.com', {
+    resolveCname: async () => ['live-app.herokuapp.com'],
+    resolveA: async () => ['1.2.3.4'],
+  });
+  assert.equal(alive.dangling, false);
+  const undecidable = await detectDanglingCname('cdn.example.com', {
+    resolveCname: async () => ['cdn.cloudfront.net'],
+    resolveA: async () => { const e = new Error('tmp'); e.code = 'ESERVFAIL'; throw e; },
+  });
+  assert.equal(undecidable.dangling, false);
+  // No CNAME to a known service (or no CNAME at all) gives no verdict.
+  assert.equal(await detectDanglingCname('x.example.com', {
+    resolveCname: async () => ['internal.example.net'],
+    resolveA: async () => ['10.0.0.1'],
+  }), null);
+  assert.equal(await detectDanglingCname('y.example.com', {
+    resolveCname: async () => { const e = new Error('none'); e.code = 'ENODATA'; throw e; },
+    resolveA: async () => ['10.0.0.1'],
+  }), null);
+  // Batch check over the conventional labels: only the dangling one reported.
+  const verdicts = await checkSubdomainTakeover('example.com', {
+    resolveCname: async (host) => (host === 'staging.example.com'
+      ? ['claim-me.s3.amazonaws.com'] : Promise.reject(Object.assign(new Error('none'), { code: 'ENODATA' }))),
+    resolveA: async () => { const e = new Error('nx'); e.code = 'ENOTFOUND'; throw e; },
+  });
+  assert.equal(verdicts.length, 1);
+  assert.equal(verdicts[0].fqdn, 'staging.example.com');
+  assert.equal(verdicts[0].dangling, true);
+  void t;
 });
 
 test('static scan finds secrets/config without leaking matched text', () => {
@@ -353,12 +420,22 @@ const parseJwtPayload = (token) => {
   } catch { return null; }
 };
 
+// A valid 1x1 PNG used by the image-anomaly check: the vulnerable
+// fixture appends a ZIP signature after IEND, the protected one serves
+// the clean file.
+const FIXTURE_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64');
+const FIXTURE_APP_SECRET = 'AKIAIOSFODNN7EXAMPLE';
+
 function deepFixtureServer(t, { protected: isProtected }) {
   const badLogins = new Map();
   const healthHits = [];
   let sidCounter = 0;
-  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // Built with \x26 escapes so the file carries the literal entity
+  // text (& < > ") for HTML escaping.
+  const esc = (s) => String(s).replace(/&/g, '\x26amp;').replace(/</g, '\x26lt;')
+    .replace(/>/g, '\x26gt;').replace(/"/g, '\x26quot;');
   const server = http.createServer((req, res) => {
     let url;
     try { url = new URL(req.url, 'http://fixture'); }
@@ -454,6 +531,7 @@ function deepFixtureServer(t, { protected: isProtected }) {
             + '<a href="/api/orders/1">order</a> <a href="/api/health">health</a> '
             + '<a href="/admin">admin</a> <a href="/debug">debug</a> '
             + '<a href="/webhooks/payment">webhook</a> '
+            + '<img src="/logo.png" alt="logo"> '
             + (isProtected
               ? '<form method="post" action="/logout"><input type="submit" value="logout"></form>'
               : '<a href="/logout">logout</a>')
@@ -462,7 +540,16 @@ function deepFixtureServer(t, { protected: isProtected }) {
         }
         case '/app.js':
           return send(200, "fetch('/api/orders/1'); fetch('/graphql', {method:'POST'});"
+            + (isProtected ? '' : `\nconst leaked = '${FIXTURE_APP_SECRET}';`)
             + '\n//# sourceMappingURL=/app.js.map', { 'content-type': 'text/javascript' });
+        case '/logo.png': {
+          // Vulnerable: a ZIP archive signature appended after the PNG
+          // IEND chunk (polyglot / stego shape). Protected: the clean file.
+          const bytes = isProtected ? FIXTURE_PNG
+            : Buffer.concat([FIXTURE_PNG,
+              Buffer.from('PK\x03\x04' + 'appended-payload-'.repeat(3))]);
+          return send(200, bytes, { 'content-type': 'image/png' });
+        }
         case '/app.js.map':
           return isProtected ? send(404, 'nope')
             : send(200, '{"version":3,"sources":["app.ts"]}', { 'content-type': 'application/json' });
@@ -511,6 +598,9 @@ function deepFixtureServer(t, { protected: isProtected }) {
               + '</form></body></html>', { 'set-cookie': cookies });
           }
           const fields = new URLSearchParams(body);
+          if (isProtected && fields.get('csrf_token') !== 'fixture-csrf') {
+            return send(403, 'invalid csrf token');
+          }
           const username = fields.get('username') || '';
           const password = fields.get('password') || '';
           if (DEEP_PASSWORDS[username] && DEEP_PASSWORDS[username] === password) {
@@ -558,6 +648,7 @@ function deepFixtureServer(t, { protected: isProtected }) {
         }
         case '/cart':
           return send(200, '<html><body><form method="post" action="/cart/add">'
+            + '<input type="hidden" name="csrf_token" value="cart-csrf">'
             + '<input name="productId" value="1"><input name="quantity" value="1">'
             + '<input name="price" value="100"><input name="coupon">'
             + '<input name="currency" value="USD"></form></body></html>');
@@ -568,6 +659,9 @@ function deepFixtureServer(t, { protected: isProtected }) {
           const coupon = fields.get('coupon') || '';
           const currency = fields.get('currency') || 'USD';
           if (isProtected) {
+            // The protected fixture enforces the CSRF token; the
+            // vulnerable one carries the field but never checks it.
+            if (fields.get('csrf_token') !== 'cart-csrf') return send(403, 'invalid csrf token');
             if (!(quantity > 0)) return send(400, 'invalid quantity');
             if (price !== 100) return send(400, 'invalid price');
             if (coupon) return send(400, 'unknown coupon');
@@ -665,6 +759,18 @@ function deepFixtureServer(t, { protected: isProtected }) {
       }
     });
   });
+  // WebSocket handshake: the vulnerable fixture accepts /ws from ANY
+  // Origin (the cross-site WebSocket hijacking shape); the protected
+  // one refuses every upgrade and other paths are refused too.
+  server.on('upgrade', (req, socket) => {
+    let pathname = '/';
+    try { pathname = new URL(req.url, 'http://fixture').pathname; } catch { /* default */ }
+    if (isProtected || pathname !== '/ws') {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+  });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       t.after(() => new Promise((done) => {
@@ -708,7 +814,7 @@ async function deepRun(t, { protected: isProtected, realEngines = false }) {
 }
 
 test('deep profile: planned total, vulnerable fixture findings, credentials never stored', async (t) => {
-  assert.equal(plannedTotal('url', 'deep-deterministic'), 160);
+  assert.equal(plannedTotal('url', 'deep-deterministic'), 165);
   const { base, dir, op, run, results, durationMs } = await deepRun(t, { protected: false });
   assert.equal(run.status, 'complete', JSON.stringify(run));
   assert.equal(run.phase, 'abuse-limits');
@@ -729,9 +835,19 @@ test('deep profile: planned total, vulnerable fixture findings, credentials neve
     'deep:login-rate-limit', 'deep:session-fixation',
     'deep:admin-surface', 'deep:openapi-swagger', 'deep:backup-sourcemap',
     'deep:content-discovery', 'class:graphql-introspection',
+    'deep:js-secrets', 'deep:image-anomaly', 'deep:csrf-enforcement',
+    'deep:websocket-origin',
     'deep:backdoor-shell-paths','deep:backdoor-webshell-signature','deep:backdoor-debug-endpoints','deep:backdoor-install-setup','deep:backdoor-unauth-admin-api','deep:backdoor-default-creds-surface','deep:backdoor-cron-unauth','deep:backdoor-upload-execute','deep:backdoor-ssrf-internal','deep:backdoor-deserialization','deep:backdoor-hidden-params','deep:backdoor-listing-upload-dirs']) {
     assert.equal(byId(results, id).status, 'finding', `${id}: ${byId(results, id).evidence}`);
   }
+  // The JS-secret finding names the pattern only: the matched key value
+  // never appears in any stored result.
+  assert.match(byId(results, 'deep:js-secrets').evidence, /AWS access key id/);
+  assert.ok(!JSON.stringify(results).includes(FIXTURE_APP_SECRET),
+    'JS secret value leaked into stored results');
+  // IP/local targets: the DNS CNAME takeover check is not applicable.
+  assert.equal(byId(results, 'deep:subdomain-takeover').status, 'inconclusive');
+  assert.match(byId(results, 'deep:subdomain-takeover').evidence, /not applicable/);
   assert.equal(byId(results, 'deep:test-account-login').status, 'blocked');
   assert.match(byId(results, 'deep:test-account-login').evidence, /alice-account.*succeeded/);
   for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap', 'nmap']) {
@@ -779,10 +895,13 @@ test('deep profile: protected fixture, same set, fewer findings, IDOR/business b
     'deep:coupon-tamper', 'deep:upload-rejection', 'deep:webhook-signature',
     'deep:xss-reflected', 'deep:sqli-error', 'deep:open-redirect',
     'deep:jwt-none-alg', 'deep:login-rate-limit', 'deep:session-fixation',
-    'deep:rate-limit-general', 'class:graphql-introspection']) {
+    'deep:rate-limit-general', 'class:graphql-introspection',
+    'deep:js-secrets', 'deep:image-anomaly', 'deep:csrf-enforcement',
+    'deep:websocket-origin']) {
     assert.equal(byId(prot.results, id).status, 'blocked',
       `${id}: ${byId(prot.results, id).evidence}`);
   }
+  assert.equal(byId(prot.results, 'deep:subdomain-takeover').status, 'inconclusive');
 });
 
 test('deep profile: old profiles rejected; testAccounts validation (target/origin/count)', async (t) => {
@@ -1264,15 +1383,15 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   assert.equal(byId(results, 'engine:httpx').engineStats.excludedFromTotal, true);
   assert.equal(byId(results, 'engine:katana').engineStats.excludedFromTotal, true);
 
-  // Full-count reflection for this URL fixture: 150 built-in +
+  // Full-count reflection for this URL fixture: 155 built-in +
   // 60 Nuclei templates + ffuf paths; ZAP ran uncounted, so the
   // total is a minimum.
   const urlCounts = countsOf(results);
-  assert.equal(urlCounts.builtInChecks, 150);
+  assert.equal(urlCounts.builtInChecks, 155);
   assert.equal(urlCounts.engineChecksRun, 60 + ffufWords.words);
   assert.equal(urlCounts.engineMatched, 57);
   assert.equal(urlCounts.engineBlocked, 4 + ffufWords.words - 1);
-  assert.equal(urlCounts.totalChecks, 150 + 60 + ffufWords.words);
+  assert.equal(urlCounts.totalChecks, 155 + 60 + ffufWords.words);
   assert.equal(urlCounts.totalIsMinimum, true);
   assert.equal(urlCounts.listedChecks, results.length);
   const argvBlob = ['nuclei-args.json', 'zap-args.json', 'ffuf-args.json']
@@ -2058,7 +2177,7 @@ test('backend web UI: submit URL form, Deep only, full count, audit export', asy
     'id="secPresetMedusa"', 'data-secpreset="https://medusa-test.credestate.cloud"',
     '>Medusa</button>', 'secUrl.value = secPreset.dataset.secpreset',
     'I own / am authorized to test this asset', 'Run Deep test',
-    '160 checks + 10 URL engines', 'checks counted', 'Vulnerability found',
+    '165 checks + 10 URL engines', 'checks counted', 'Vulnerability found',
     'External engines ', 'secPhase(r.phase)',
     'Export log (CSV)', 'audit log', "profile: 'deep-deterministic'",
     "authorized: true"]) {
