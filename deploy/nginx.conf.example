@@ -1,0 +1,74 @@
+# Pangoline backend behind nginx: TLS termination + trusted proxy headers.
+#
+# The backend itself speaks plain HTTP and binds 127.0.0.1:8787. Never
+# expose 8787 directly. With this proxy in front, set in the backend env:
+#   PANGOLINE_TRUST_PROXY=loopback
+# so the backend honours X-Forwarded-For / X-Forwarded-Proto from nginx
+# only (per-client source IP for canary locks and rate limits, HSTS on
+# HTTPS responses). Without PANGOLINE_TRUST_PROXY the backend ignores
+# those headers, which is the safe default for direct exposure.
+#
+# Replace backend.example.com and the certificate paths. Get certificates
+# with your usual ACME client; renewals are outside this example.
+
+limit_req_zone $binary_remote_addr zone=pangoline_api:10m rate=10r/s;
+limit_req_zone $binary_remote_addr zone=pangoline_login:10m rate=1r/s;
+
+server {
+    listen 80;
+    server_name backend.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name backend.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/backend.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/backend.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+
+    # Backend body cap is 64 KiB by default; keep nginx aligned.
+    # The one exception is POST /api/submissions (encrypted packet
+    # relay, 10 MB ciphertext cap), raised in its location below.
+    client_max_body_size 64k;
+    server_tokens off;
+
+    location /api/admin/login {
+        limit_req zone=pangoline_login burst=5 nodelay;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+
+    location = /api/submissions {
+        # Encrypted submission packet upload: base64 of up to
+        # 10 MB ciphertext. Everything else stays at 64k.
+        client_max_body_size 15m;
+        limit_req zone=pangoline_api burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+
+    location / {
+        limit_req zone=pangoline_api burst=30 nodelay;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+    }
+}
