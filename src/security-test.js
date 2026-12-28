@@ -246,7 +246,7 @@ function makeProber({ allowLocal, lookup, timeoutMs, maxRequests, maxResponseByt
    * Returns status/headers/body text (capped); body is used only
    * for marker checks in memory and never stored or reported.
    */
-  async function probe(url, { method = 'GET', headers = {}, body = null } = {}) {
+  async function probe(url, { method = 'GET', headers = {}, body = null, binary = false } = {}) {
     if (requestsMade >= maxRequests) {
       return { skipped: true, status: 0, headers: {}, text: '', error: 'request cap reached' };
     }
@@ -311,13 +311,18 @@ function makeProber({ allowLocal, lookup, timeoutMs, maxRequests, maxResponseByt
               subjectCn: cert.subject && cert.subject.CN ? String(cert.subject.CN) : null,
             };
           }
-          resolvePromise({
+          const bodyBuffer = Buffer.concat(chunks);
+          const result = {
             status: res.statusCode || 0,
             headers: res.headers || {},
-            text: Buffer.concat(chunks).toString('utf8'),
             truncated,
             tls,
-          });
+          };
+          // binary: true keeps the raw bytes (image analysis) and skips
+          // the utf8 decode; every other caller keeps the text shape.
+          if (binary) result.buffer = bodyBuffer;
+          else result.text = bodyBuffer.toString('utf8');
+          resolvePromise(result);
         };
         res.on('end', done);
         res.on('error', done);
@@ -343,7 +348,80 @@ function makeProber({ allowLocal, lookup, timeoutMs, maxRequests, maxResponseByt
     });
   }
 
-  return { probe, get requestsMade() { return requestsMade; } };
+  /**
+   * WebSocket handshake probe with an attacker-chosen Origin,
+   * pinned to the validated address like every other request. No
+   * frames are ever sent: a 101 response is the whole evidence and
+   * the socket is destroyed immediately. A normal HTTP response
+   * (non-101) means the server refused the upgrade; a dead socket
+   * means nothing answered.
+   */
+  async function wsUpgrade(url, { origin } = {}) {
+    if (requestsMade >= maxRequests) {
+      return { skipped: true, status: 0, upgraded: false, error: 'request cap reached' };
+    }
+    let validated;
+    try {
+      validated = await resolve(url);
+    } catch (e) {
+      return { blocked: true, status: 0, upgraded: false, error: e.message };
+    }
+    requestsMade += 1;
+    if (pacingMs) await sleep(pacingMs);
+    const target = validated.addresses[0];
+    const isHttps = url.protocol === 'https:';
+    const port = url.port ? Number(url.port) : (isHttps ? 443 : 80);
+    const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+    return new Promise((resolvePromise) => {
+      const lib = isHttps ? https : http;
+      const req = lib.request({
+        protocol: url.protocol,
+        hostname: target.address,
+        family: target.family,
+        port,
+        path: `${url.pathname || '/'}${url.search || ''}`,
+        method: 'GET',
+        headers: {
+          'user-agent': 'Pangoline-Security-Test/1.0 (authorised deterministic test)',
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': crypto.randomBytes(16).toString('base64'),
+          ...(origin ? { origin } : {}),
+          host: hostHeader,
+        },
+        servername: net.isIP(url.hostname.replace(/^\[|\]$/g, '')) ? undefined : url.hostname,
+        rejectUnauthorized: true,
+        timeout: timeoutMs,
+      });
+      let settled = false;
+      const settle = (result) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(result);
+      };
+      req.on('upgrade', (res, socket) => {
+        settle({ status: res.statusCode || 101, headers: res.headers || {}, upgraded: true });
+        socket.destroy();
+      });
+      req.on('response', (res) => {
+        settle({ status: res.statusCode || 0, headers: res.headers || {}, upgraded: false });
+        res.resume();
+        if (res.socket) res.socket.destroy();
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        settle({ status: 0, headers: {}, upgraded: false, error: `timeout after ${timeoutMs}ms` });
+      });
+      req.on('error', (e) => settle({
+        status: 0, headers: {}, upgraded: false,
+        error: String((e && e.code) || 'request failed').slice(0, 60),
+      }));
+      req.end();
+    });
+  }
+
+  return { probe, wsUpgrade, get requestsMade() { return requestsMade; } };
 }
 
 /** Run tasks with bounded concurrency (2), preserving order. */
@@ -1026,11 +1104,161 @@ const DEEP_CHECKS = [
   ['abuse-limits', 'engine:nikto', 'external-engine', 'External engine: nikto (server misconfig, GPL separate process)', 'medium', 'Fix nikto items; install nikto or set PANGOLINE_NIKTO_BIN.'],
   ['abuse-limits', 'engine:zap', 'external-engine', 'External engine: OWASP ZAP (automation plan, authenticated when test account supplied)', 'medium', 'Review ZAP alerts; install ZAP or set PANGOLINE_ZAP_BIN.'],
   ['abuse-limits', 'engine:nmap', 'external-engine', 'External engine: Nmap (service/version + safe scripts)', 'medium', 'Close or firewall unexpected open ports; install nmap or set PANGOLINE_NMAP_BIN.'],
+  ['discovery', 'deep:js-secrets', 'discovery', 'Secrets mined from same-origin JavaScript', 'high', 'Remove secrets from client-side code and rotate them; load secrets server-side only.'],
+  ['discovery', 'deep:image-anomaly', 'discovery', 'Image files carry no appended payload (stego/polyglot)', 'medium', 'Strip trailing data from published images and re-encode originals.'],
+  ['discovery', 'deep:subdomain-takeover', 'discovery', 'Dangling CNAME subdomain takeover', 'high', 'Remove the dangling DNS record or claim the service; never leave records pointing at unmanaged services.'],
+  ['auth-session', 'deep:csrf-enforcement', 'auth-session', 'CSRF token is enforced server-side', 'high', 'Reject state-changing requests whose CSRF token is missing or invalid.'],
+  ['access-control', 'deep:websocket-origin', 'access-control', 'WebSocket rejects foreign Origin (CSWSH)', 'high', 'Validate the Origin header on WebSocket handshakes and require authentication before upgrading.'],
 ].map(([phase, id, category, title, severity, fix]) => Object.freeze({
   phase, id, category, title, severity, fix,
 }));
 const DEEP_EXTRA_CHECK_COUNT = DEEP_CHECKS.length;
 const DEEP_CHECK_BY_ID = new Map(DEEP_CHECKS.map((c) => [c.id, c]));
+
+// ---------- support tables for the JS-secret / image / DNS checks ----------
+// Original pattern set for same-origin script secret mining. A
+// matched value is never stored: evidence names the pattern and the
+// script path only (same policy as the GitHub static scan).
+const JS_SECRET_PATTERNS = Object.freeze([
+  { id: 'aws-access-key', name: 'AWS access key id', re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { id: 'google-api-key', name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { id: 'private-key', name: 'Private key block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { id: 'slack-token', name: 'Slack token', re: /\bxox[bpars]-[0-9A-Za-z-]{10,}\b/ },
+  { id: 'jwt', name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/ },
+]);
+const JS_SECRET_ASSIGNMENT_NAME = 'Hard-coded API key/secret assignment';
+const JS_SECRET_ASSIGNMENT = /(?:api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"]([^'"]{12,})['"]/gi;
+
+/** Pattern names matched in script text (never the matched value). */
+function scanJsSecrets(text) {
+  const hits = new Set();
+  const src = String(text || '');
+  for (const pattern of JS_SECRET_PATTERNS) {
+    if (pattern.re.test(src)) hits.add(pattern.name);
+  }
+  const re = new RegExp(JS_SECRET_ASSIGNMENT.source, 'gi');
+  let match;
+  while ((match = re.exec(src))) {
+    if (!PLACEHOLDER.test(match[1])) { hits.add(JS_SECRET_ASSIGNMENT_NAME); break; }
+  }
+  return [...hits];
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const IEND_MARKER = Buffer.from('IEND');
+const ZIP_SIGNATURES = Object.freeze([
+  Buffer.from([0x50, 0x4b, 0x03, 0x04]), // local file header
+  Buffer.from([0x50, 0x4b, 0x05, 0x06]), // end of central directory
+]);
+const IMAGE_ANOMALY_MIN_TRAILING_BYTES = 16;
+const IMAGE_ANOMALY_TAIL_BYTES = 200;
+
+/**
+ * Analyse image bytes for appended payloads: PNG data after the
+ * IEND chunk and a ZIP signature in the tail (polyglot file). The
+ * content is never returned, only the anomaly descriptions.
+ */
+function analyseImageBytes(buffer) {
+  const anomalies = [];
+  if (!buffer || !buffer.length) return anomalies;
+  if (buffer.length >= PNG_SIGNATURE.length
+    && buffer.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE)) {
+    const idx = buffer.lastIndexOf(IEND_MARKER);
+    if (idx >= 0) {
+      // IEND chunk = marker + 4-byte CRC; anything past that is appended.
+      const trailing = buffer.length - (idx + IEND_MARKER.length + 4);
+      if (trailing > IMAGE_ANOMALY_MIN_TRAILING_BYTES) {
+        anomalies.push(`${trailing} byte(s) after the PNG IEND chunk`);
+      }
+    }
+  }
+  const tail = buffer.subarray(Math.max(0, buffer.length - IMAGE_ANOMALY_TAIL_BYTES));
+  if (ZIP_SIGNATURES.some((signature) => tail.includes(signature))) {
+    anomalies.push('ZIP archive signature in the image tail (polyglot shape)');
+  }
+  return anomalies;
+}
+
+// Subdomain-takeover fingerprints (dangling CNAME to these services).
+const TAKEOVER_FINGERPRINTS = Object.freeze({
+  'cloudfront.net': 'AWS CloudFront',
+  'herokuapp.com': 'Heroku',
+  'github.io': 'GitHub Pages',
+  'azurewebsites.net': 'Azure App Service',
+  's3.amazonaws.com': 'AWS S3',
+  'shopify.com': 'Shopify',
+  'fastly.net': 'Fastly',
+});
+const TAKEOVER_LABELS = Object.freeze([
+  'www', 'dev', 'staging', 'api', 'app', 'blog', 'admin', 'test', 'mail', 'cdn',
+]);
+const DNS_LOOKUP_TIMEOUT_MS = 3000;
+
+function withDnsTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('dns lookup timeout'), { code: 'ETIMEOUT' })), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The domain whose subdomains are checked: the apex-ish parent of a
+ * multi-label host (heuristic: last two labels; a leading "www." is
+ * dropped first). A single-label or two-label name is used as-is.
+ */
+function takeoverBaseDomain(hostname) {
+  const labels = String(hostname || '').toLowerCase().replace(/\.$/, '').split('.').filter(Boolean);
+  if (labels.length <= 2) return labels.join('.');
+  if (labels[0] === 'www') return labels.slice(1).join('.');
+  return labels.slice(-2).join('.');
+}
+
+/**
+ * One dangling-CNAME verdict for a fqdn. A CNAME to a known
+ * takeover-prone service whose target does not resolve
+ * (NXDOMAIN/ENOTFOUND/ENODATA or an empty A answer) is dangling;
+ * a resolving target is alive; any other lookup error is
+ * undecidable (dangling: false). Returns null when there is no
+ * CNAME to a known service. Never throws.
+ */
+async function detectDanglingCname(fqdn, { resolveCname, resolveA, timeoutMs = DNS_LOOKUP_TIMEOUT_MS } = {}) {
+  const cnameLookup = resolveCname || ((host) => dns.promises.resolveCname(host));
+  const addressLookup = resolveA || ((host) => dns.promises.resolveA(host));
+  let records;
+  try {
+    records = await withDnsTimeout(Promise.resolve(cnameLookup(fqdn)), timeoutMs);
+  } catch { return null; }
+  const targets = Array.isArray(records) ? records : [records];
+  for (const raw of targets) {
+    const target = String(raw || '').toLowerCase().replace(/\.$/, '');
+    if (!target) continue;
+    const suffix = Object.keys(TAKEOVER_FINGERPRINTS)
+      .find((service) => target === service || target.endsWith(`.${service}`));
+    if (!suffix) continue;
+    const service = TAKEOVER_FINGERPRINTS[suffix];
+    try {
+      const answers = await withDnsTimeout(Promise.resolve(addressLookup(target)), timeoutMs);
+      const alive = Array.isArray(answers) ? answers.length > 0 : Boolean(answers);
+      return { fqdn, target, service, dangling: !alive };
+    } catch (e) {
+      const code = String((e && e.code) || '');
+      return { fqdn, target, service, dangling: ['ENOTFOUND', 'ENODATA', 'NXDOMAIN'].includes(code) };
+    }
+  }
+  return null;
+}
+
+/** Dangling-CNAME check across the conventional subdomain labels. */
+async function checkSubdomainTakeover(baseDomain, options = {}) {
+  const verdicts = [];
+  for (const label of TAKEOVER_LABELS) {
+    const verdict = await detectDanglingCname(`${label}.${baseDomain}`, options);
+    if (verdict) verdicts.push(verdict);
+  }
+  return verdicts;
+}
 
 const parseAttrs = (tag) => {
   const attrs = {};
@@ -1396,6 +1624,78 @@ async function deepDiscovery(ctx) {
     tech.length ? `fingerprint markers: ${[...new Set(tech)].join(', ')}`
       + (versionLeak ? '; version numbers disclosed' : '; no version numbers')
       : 'no technology markers in headers/crawled pages');
+
+  // JS secret mining: the same-origin scripts already fetched above
+  // are scanned in memory. Evidence names the pattern and script
+  // path only — a matched secret value is never stored.
+  {
+    const scripts = surface.scripts.filter(({ res }) => res.status === 200);
+    const hits = [];
+    for (const { url, res } of scripts) {
+      const names = scanJsSecrets(res.text);
+      if (names.length) hits.push(`${pathOf(url)} (${names.join(', ')})`);
+    }
+    deep('deep:js-secrets', hits.length ? 'finding' : scripts.length ? 'blocked' : 'inconclusive',
+      scripts.length
+        ? (hits.length
+          ? `VULNERABILITY: secret pattern(s) in same-origin script(s): ${hits.join('; ')} (matched values not stored)`
+          : `${scripts.length} same-origin script(s) mined: no secret pattern matched`)
+        : 'no same-origin script was fetched to mine');
+  }
+
+  // Image stego / polyglot probe: same-origin <img> resources are
+  // fetched as bytes and checked for appended data after the PNG
+  // IEND chunk and for a ZIP signature in the tail.
+  {
+    const imageUrls = [...new Map(surface.resources
+      .filter((r) => r.tag === 'img' && r.url.origin === finalUrl.origin)
+      .map((r) => [r.url.toString(), r.url])).values()].slice(0, 5);
+    const anomalies = [];
+    const lines = [];
+    let fetched = 0;
+    for (const imageUrl of imageUrls) {
+      const res = await prober.probe(imageUrl, { binary: true });
+      if (res.status !== 200 || !res.buffer) {
+        lines.push(`${imageUrl.pathname} -> ${res.status || res.error || 0}`);
+        continue;
+      }
+      fetched += 1;
+      const found = analyseImageBytes(res.buffer);
+      lines.push(`${imageUrl.pathname} -> 200, ${res.buffer.length} byte(s)`
+        + (found.length ? `: ${found.join(', ')}` : ', no anomaly'));
+      if (found.length) anomalies.push(`${imageUrl.pathname}: ${found.join(', ')}`);
+    }
+    deep('deep:image-anomaly', anomalies.length ? 'finding' : fetched ? 'blocked' : 'inconclusive',
+      imageUrls.length
+        ? (fetched
+          ? `${fetched} image(s) analysed: ${lines.join('; ')}`
+          : `no image answered 200: ${lines.join('; ')}`)
+        : 'no same-origin <img> resource discovered to analyse');
+  }
+
+  // Dangling CNAME (subdomain takeover) across conventional labels of
+  // the target's parent domain. DNS lookups only, bounded per label;
+  // skipped for IP / local / single-label targets.
+  {
+    const hostname = finalUrl.hostname.replace(/^\[|\]$/g, '');
+    const isIp = net.isIP(hostname) !== 0;
+    if (isIp || isLocalHostname(hostname) || !hostname.includes('.')) {
+      deep('deep:subdomain-takeover', 'inconclusive',
+        `target host ${isIp ? 'is an IP address' : 'is a local/single-label name'}; `
+        + 'DNS CNAME takeover check not applicable');
+    } else {
+      const baseDomain = takeoverBaseDomain(hostname);
+      const verdicts = await checkSubdomainTakeover(baseDomain, ctx.dnsResolvers || {});
+      const dangling = verdicts.filter((v) => v.dangling);
+      deep('deep:subdomain-takeover', dangling.length ? 'finding' : verdicts.length ? 'blocked' : 'inconclusive',
+        verdicts.length
+          ? `${TAKEOVER_LABELS.length} label(s) under ${baseDomain} checked: ${verdicts
+            .map((v) => `${v.fqdn} -> ${v.target} (${v.service}) ${v.dangling ? 'DANGLING' : 'alive'}`)
+            .join('; ')}`
+          : `no CNAME to a known takeover-prone service under ${baseDomain} `
+            + `(${TAKEOVER_LABELS.length} label(s) checked, each CNAME+address lookup bounded)`);
+    }
+  }
 }
 
 function collectApiAndObjects(ctx, text, found) {
@@ -1995,12 +2295,89 @@ async function deepAuth(ctx) {
       /no-store|no-cache|private/i.test(cc) ? 'blocked' : 'finding',
       `GET ${surface.loginPage.pathname} -> ${loginRes.status}; cache-control: ${cc || '(absent)'}`);
   }
+  // CSRF token enforcement: POST a form that carries a CSRF token
+  // field twice — once with the form's own token value, once with an
+  // invalid one, the rest identical. A rejection (403/419 or a CSRF
+  // marker) means the token is checked; a byte-identical response
+  // means it is not. Payment/order/delete-shaped actions are never
+  // submitted.
+  {
+    const csrfName = /csrf|_token|authenticity|xsrf/i;
+    const csrfForm = surface.forms.find((f) => f.method === 'post'
+      && f.inputs.some((i) => csrfName.test(i.name))
+      && !/(pay|payment|order|confirm|delete|remove|destroy|logout|signout)/i
+        .test(f.action.pathname));
+    if (!csrfForm) {
+      deep('deep:csrf-enforcement', 'inconclusive',
+        'no POST form with a CSRF token field discovered (token absence is covered by deep:login-csrf)');
+    } else {
+      const tokenField = csrfForm.inputs.find((i) => csrfName.test(i.name));
+      const tokenValue = tokenField.value || '';
+      const overrides = {};
+      const passField = csrfForm.inputs.find((i) => i.type === 'password');
+      if (passField) {
+        const userField = csrfForm.inputs.find((i) => i.type !== 'password'
+          && /user|email|login|name/i.test(i.name));
+        overrides[userField ? userField.name : 'username'] = 'pangoline-probe-nonexistent';
+        overrides[passField.name] = 'pangoline-probe-wrong-password';
+      }
+      const withToken = await submitForm(ctx, csrfForm,
+        { ...overrides, [tokenField.name]: tokenValue });
+      const invalidToken = await submitForm(ctx, csrfForm,
+        { ...overrides, [tokenField.name]: 'pangoline-invalid-csrf-token' });
+      const rejected = (res) => [403, 419].includes(res.status)
+        || /(csrf|invalid token|token.*(invalid|missing|expired)|forbidden)/i.test(res.text || '');
+      const sameResponse = withToken.status === invalidToken.status
+        && bodyHash(withToken) === bodyHash(invalidToken);
+      const weakToken = tokenValue.length < 8 || new Set(tokenValue).size < 4;
+      deep('deep:csrf-enforcement',
+        rejected(invalidToken) ? 'blocked' : sameResponse ? 'finding' : 'inconclusive',
+        `POST ${csrfForm.action.pathname} with token field "${tokenField.name}" `
+        + `(${weakToken ? 'low-entropy or short token value' : `token length ${tokenValue.length}`}): `
+        + `form token -> ${withToken.status || withToken.error}, `
+        + `invalid token -> ${invalidToken.status || invalidToken.error}; `
+        + (rejected(invalidToken)
+          ? 'the invalid token was rejected, so the token is enforced'
+          : sameResponse
+            ? 'VULNERABILITY: response identical with an invalid token, so the token is not enforced'
+            : 'responses differ without a clear CSRF rejection marker'));
+    }
+  }
 }
 
 async function deepAccessControl(ctx) {
-  const { prober, deep, surface } = ctx;
+  const { prober, deep, surface, at, finalUrl } = ctx;
   const objects = surface.objectUrls.slice(0, 4);
   const [a, b] = surface.sessions;
+  // WebSocket handshake with a foreign Origin (cross-site WebSocket
+  // hijacking shape): conventional paths, no frames exchanged. A
+  // 101 is the finding; a non-101 HTTP answer means the server
+  // refused the upgrade; a dead socket means nothing answered.
+  {
+    const wsPaths = ['/ws', '/socket', '/websocket', '/live', '/chat'];
+    const lines = [];
+    let upgraded = null;
+    let answered = 0;
+    for (const path of wsPaths) {
+      const res = await prober.wsUpgrade(at(path), {
+        origin: 'https://pangoline-ws-probe.example',
+      });
+      if (res.upgraded) {
+        upgraded = path;
+        lines.push(`GET ${path} Upgrade -> ${res.status} (handshake accepted with a foreign Origin)`);
+        break;
+      }
+      if (res.status) answered += 1;
+      lines.push(`GET ${path} Upgrade -> ${res.status || res.error || 0}`);
+    }
+    deep('deep:websocket-origin', upgraded ? 'finding' : answered ? 'blocked' : 'inconclusive',
+      upgraded
+        ? `VULNERABILITY: WebSocket handshake at ${upgraded} accepted Origin `
+          + 'https://pangoline-ws-probe.example (cross-site WebSocket hijacking shape; no frames exchanged)'
+        : answered
+          ? `WebSocket handshake with a foreign Origin refused: ${lines.join('; ')}`
+          : `no WebSocket endpoint answered a handshake: ${lines.join('; ')}`);
+  }
   if (!objects.length) {
     deep('deep:idor-bola', 'inconclusive', 'no object URLs with numeric/uuid ids discovered');
     deep('deep:unauthenticated-object', 'inconclusive', 'no object URLs discovered');
@@ -5035,7 +5412,7 @@ function countsOf(results) {
   //
   // Full-count reflection: `total`/`listedChecks` are the listed
   // result rows (back-compat). `builtInChecks` is every non-engine
-  // row (URL 150 of 159 listed, GitHub 166 of 172; engine summary
+  // row (URL 155 of 165 listed, GitHub 166 of 172; engine summary
   // rows are excluded so their templates/rules are not double
   // counted, and engine finding rows are matched outcomes, not
   // extra checks). `engineChecksRun` sums engineStats.run over
@@ -5162,6 +5539,9 @@ module.exports = {
   PROFILES, PROFILE, LIMITS, MANUAL_CHECKS, STATIC_RULES, STATIC_CHECK_COUNT,
   BASELINE_CHECK_COUNT, FULL_EXTRA_CHECK_COUNT, DEEP_EXTRA_CHECK_COUNT,
   DEEP_CHECKS, DEEP_PHASES, SENSITIVE_PATHS,
+  JS_SECRET_PATTERNS, scanJsSecrets, analyseImageBytes,
+  TAKEOVER_FINGERPRINTS, TAKEOVER_LABELS, takeoverBaseDomain,
+  detectDanglingCname, checkSubdomainTakeover,
   ENGINE_TIMEOUTS_MS, ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS,
   ENGINE_FINDING_ROW_CAP,
   FFUF_WORDLIST, parseNucleiOutput, parseZapReport, parseNmapXml,

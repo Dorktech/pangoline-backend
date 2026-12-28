@@ -911,7 +911,7 @@ Deterministic probes only — no LLM, no AI service, no API key
   12 class-level probes (reflected XSS, SQLi error, SSTI,
   traversal, command injection, open redirect, SSRF parameter,
   host-header, cache poisoning, CRLF, GraphQL introspection,
-  admin surface) and 86 deep checks — 159 planned incl. the 7
+  admin surface) and 92 deep checks — 165 planned incl. the 7
   manual, all features enabled by default. A generic URL cannot
   run the library catalogue's 464 methods — that needs the app's
   own deterministic control endpoint or source — so results are
@@ -920,15 +920,23 @@ Deterministic probes only — no LLM, no AI service, no API key
   field as they run: `baseline`, `class-probes`,
   `discovery` (same-origin crawl depth 2, cap 40 pages; forms/API
   inventory, login/admin/OpenAPI/.well-known/backup/source-map,
-  mixed content, SRI, content discovery, tech fingerprint),
+  mixed content, SRI, content discovery, tech fingerprint,
+  JS secret mining in same-origin script bodies — pattern name +
+  script path only, placeholder values ignored, never the matched
+  value; image anomaly probe — bytes after the PNG IEND chunk, an
+  appended ZIP signature; subdomain-takeover CNAME check over a
+  fixed label list on the target's parent domain, real DNS,
+  inconclusive for IP targets),
   `injection` (per-parameter, cap 12, baseline-diff: XSS, SQLi
   error + boolean, SSTI, traversal, command injection, open
   redirect, SSRF, CRLF, NoSQL, LDAP/XPath, prototype pollution,
   mass assignment), `auth-session` (login CSRF/autocomplete/
-  cookie flags, logout, reset enumeration shape, login rate
-  limit with a clearly fake username, session fixation, cookie
-  scope), `access-control` (IDOR/BOLA + unauthenticated object
-  access), `business-logic` (cart-level only — payment/order-
+  cookie flags, CSRF enforcement — a form token's shape plus an
+  invalid-token submission that must be rejected, logout, reset
+  enumeration shape, login rate limit with a clearly fake
+  username, session fixation, cookie scope), `access-control`
+  (IDOR/BOLA + unauthenticated object access, WebSocket handshake
+  from a foreign Origin), `business-logic` (cart-level only — payment/order-
   confirm endpoints are never submitted: negative quantity,
   price/coupon/currency tamper, product-id tamper),
   `api-graphql-jwt` (GraphQL depth/alias-batch/field suggestion,
@@ -1130,7 +1138,7 @@ Deterministic probes only — no LLM, no AI service, no API key
   expose a rule count, so they are `counted: false`; httpx/katana
   are fingerprint/discovery (`excludedFromTotal: true`), not
   vulnerability checks. `totalChecks = builtInChecks` (non-engine
-  rows: 150 URL / 165 GitHub) `+ engineChecksRun` (counted engines
+  rows: 155 URL / 166 GitHub) `+ engineChecksRun` (counted engines
   only); `totalIsMinimum: true` ("at least") when an engine that
   ran was partial or uncounted. Absent/not-exercised engines do
   not force a minimum. Runs recorded before `engineStats` existed
