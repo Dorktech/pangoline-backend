@@ -1,0 +1,16 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+signer-key.json
+node_modules/
+.env
+dev-secrets.json
+canary-key.txt
+guard-config.json
+*.tar.gz
+*.tar.gz.enc
+
+.env
+data/
+*.db*
