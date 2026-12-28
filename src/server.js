@@ -19,7 +19,7 @@ const {
   runGithubSecurityTest, parseGithubRepoInput, fetchGithubRepoFiles,
   isLockfilePath,
   plannedTotal: securityTestPlannedTotal,
-  countsOf: securityTestCounts, buildMarkdownReport,
+  countsOf: securityTestCounts, buildMarkdownReport, normalizeEngineOptions,
 } = require('./security-test');
 const {
   PangolineGuard, GuardViolation, ROUTE_REGISTRY, SYSTEM_WORKSPACE,
@@ -4939,6 +4939,7 @@ function createBackend(options = {}) {
             url: job.url, profile: job.profile,
             allowLocal: job.allowLocal, onResult, onPhase,
             testAccounts: job.testAccounts || [],
+            engineOptions: job.engineOptions || {},
           });
           results = out.results;
           requestsMade = out.requestsMade;
@@ -5086,6 +5087,23 @@ function createBackend(options = {}) {
         };
       });
     }
+    // engineOptions: exposed Nuclei tag/severity filters, sqlmap
+    // level/risk/dbms, commix level, ZAP policy, Nmap ports.
+    // Normalised (allow-listed) here; invalid values fall back to
+    // deep defaults, never passed raw to a shell (execFile argv).
+    let engineOptions = {};
+    if (body.engineOptions !== undefined) {
+      if (targetType !== 'url' || !body.engineOptions
+        || typeof body.engineOptions !== 'object' || Array.isArray(body.engineOptions)
+        || Object.keys(body.engineOptions).some((k) => ![
+          'nucleiTags', 'nucleiExcludeTags', 'nucleiSeverity',
+          'sqlmapLevel', 'sqlmapRisk', 'sqlmapDbms', 'commixLevel',
+          'maxInjectionParams', 'zapPolicy', 'nmapTopPorts',
+        ].includes(k))) {
+        throw err(400, 'VALIDATION', 'engineOptions must be an object with known engine option keys (url target only)');
+      }
+      engineOptions = normalizeEngineOptions(body.engineOptions);
+    }
     let job;
     let targetLabel;
     if (targetType === 'url') {
@@ -5121,7 +5139,7 @@ function createBackend(options = {}) {
         account.loginUrl = loginUrl.toString();
       }
       job = {
-        targetType, url: validated.url.toString(), profile, allowLocal, testAccounts,
+        targetType, url: validated.url.toString(), profile, allowLocal, testAccounts, engineOptions,
       };
     } else {
       let parsedRepo;

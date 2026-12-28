@@ -296,7 +296,7 @@ ARG ESLINT_VERSION
 ARG ESLINT_PLUGIN_SECURITY_VERSION
 
 LABEL org.opencontainers.image.title="pangoline-backend" \
-      pangoline.pentest.engines="nuclei=${NUCLEI_VERSION} nuclei-templates=${NUCLEI_TEMPLATES_VERSION} httpx=${HTTPX_VERSION} katana=${KATANA_VERSION} ffuf=${FFUF_VERSION} dalfox=${DALFOX_VERSION} sqlmap=${SQLMAP_VERSION} commix=${COMMIX_VERSION} nikto=${NIKTO_VERSION} zap=${ZAP_VERSION} semgrep=${SEMGREP_VERSION} gitleaks=${GITLEAKS_VERSION} trufflehog=${TRUFFLEHOG_VERSION} trivy=${TRIVY_VERSION} bandit=${BANDIT_VERSION} eslint=${ESLINT_VERSION} eslint-plugin-security=${ESLINT_PLUGIN_SECURITY_VERSION}"
+      pangoline.pentest.engines="nuclei=${NUCLEI_VERSION} nuclei-templates=${NUCLEI_TEMPLATES_VERSION} httpx=${HTTPX_VERSION} katana=${KATANA_VERSION} ffuf=${FFUF_VERSION} dalfox=${DALFOX_VERSION} sqlmap=${SQLMAP_VERSION} commix=${COMMIX_VERSION} nikto=${NIKTO_VERSION} zap=${ZAP_VERSION} nmap=debian-bookworm semgrep=${SEMGREP_VERSION} gitleaks=${GITLEAKS_VERSION} trufflehog=${TRUFFLEHOG_VERSION} trivy=${TRIVY_VERSION} bandit=${BANDIT_VERSION} eslint=${ESLINT_VERSION} eslint-plugin-security=${ESLINT_PLUGIN_SECURITY_VERSION}"
 
 ENV NODE_ENV=production \
     PORT=8787 \
@@ -315,6 +315,8 @@ ENV NODE_ENV=production \
     PANGOLINE_COMMIX_BIN=/opt/pentest/bin/commix \
     PANGOLINE_NIKTO_BIN=/opt/pentest/bin/nikto \
     PANGOLINE_ZAP_BIN=/opt/pentest/zap/zap.sh \
+    PANGOLINE_NMAP_BIN=/usr/bin/nmap \
+    PANGOLINE_FFUF_WORDLIST=/app/engines/wordlists/common-paths.txt \
     PANGOLINE_SEMGREP_BIN=/opt/pentest/bin/semgrep \
     PANGOLINE_SEMGREP_RULES=/opt/pentest/semgrep-rules \
     PANGOLINE_GITLEAKS_BIN=/opt/pentest/bin/gitleaks \
@@ -327,7 +329,7 @@ ENV NODE_ENV=production \
     PATH="/opt/pentest/bin:${PATH}"
 
 # python3: sqlmap/commix. perl + SSLeay/SSL: nikto (HTTPS targets).
-# default-jre-headless: OWASP ZAP headless. ca-certificates: every
+# default-jre-headless: OWASP ZAP headless. nmap: service/version scan. ca-certificates: every
 # engine verifying TLS to the authorised target.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -337,6 +339,7 @@ RUN apt-get update \
       libnet-ssleay-perl \
       libio-socket-ssl-perl \
       default-jre-headless \
+      nmap \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=engines /opt/pentest /opt/pentest

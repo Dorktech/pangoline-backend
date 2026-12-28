@@ -101,3 +101,6 @@ fingerprinting, sqlmap/commix-style boolean/error injection
 differentials). Running the built-in checks is not a Nuclei
 template run and is never reported as one; result rows labelled
 `engine:<tool>` state plainly whether that engine actually ran.
+
+- SecLists common-paths wordlist (`engines/wordlists/common-paths.txt`, from danielmiessler/SecLists Discovery/Web-Content/common.txt, MIT licence) — used as the ffuf content-discovery wordlist.
+- Nmap (Debian package, Nmap Public Source License) — run as a separate process for service/version + safe-script scanning of authorised targets only.

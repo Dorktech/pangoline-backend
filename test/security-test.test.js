@@ -19,7 +19,9 @@ const {
   FFUF_WORDLIST,
   parseNucleiOutput, parseZapReport, normalizeEngineFindingKey,
   resolveNucleiTemplates, countTemplateFiles, countNucleiTemplates,
-  countsOf, buildMarkdownReport, runUrlSecurityTest,
+  countsOf, buildMarkdownReport, runUrlSecurityTest, parseNmapXml,
+  parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
+  countNucleiTemplatesFiltered,
 } = require('../src/security-test');
 
 const FIXTURE_SECRET = 'fixture-env-secret-value-12345';
@@ -706,7 +708,7 @@ async function deepRun(t, { protected: isProtected, realEngines = false }) {
 }
 
 test('deep profile: planned total, vulnerable fixture findings, credentials never stored', async (t) => {
-  assert.equal(plannedTotal('url', 'deep-deterministic'), 159);
+  assert.equal(plannedTotal('url', 'deep-deterministic'), 160);
   const { base, dir, op, run, results, durationMs } = await deepRun(t, { protected: false });
   assert.equal(run.status, 'complete', JSON.stringify(run));
   assert.equal(run.phase, 'abuse-limits');
@@ -732,7 +734,7 @@ test('deep profile: planned total, vulnerable fixture findings, credentials neve
   }
   assert.equal(byId(results, 'deep:test-account-login').status, 'blocked');
   assert.match(byId(results, 'deep:test-account-login').evidence, /alice-account.*succeeded/);
-  for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap']) {
+  for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap', 'nmap']) {
     const row = byId(results, `engine:${tool}`);
     assert.ok(row, `engine row for ${tool}`);
     assert.equal(row.status, 'inconclusive', `${tool}: ${row.evidence}`);
@@ -852,7 +854,7 @@ test('deep profile: real external engines against local fixture (auto-detected)'
   assert.equal(run.status, 'complete', JSON.stringify(run));
   assert.equal(run.progress.done, results.length);
   assert.equal(run.progress.total, results.length);
-  for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap']) {
+  for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap', 'nmap']) {
     const row = byId(results, `engine:${tool}`);
     assert.ok(row, `engine row for ${tool}`);
     t.diagnostic(`engine:${tool} ${row.status}: ${row.evidence}`);
@@ -873,7 +875,7 @@ test('deep profile: real external engines against local fixture (auto-detected)'
   }
   if (present.includes('zap')) {
     assert.match(byId(results, 'engine:zap').evidence,
-      /engine:zap ran headless quick scan/);
+      /engine:zap ran automation plan/);
     assert.doesNotMatch(byId(results, 'engine:zap').evidence, /not driven/);
   }
 });
@@ -884,11 +886,11 @@ test('engine budgets/timeouts, ffuf wordlist, Nuclei/ZAP parsers and dedupe keys
   const fs = require('node:fs');
   const os = require('node:os');
   const path = require('node:path');
-  assert.equal(ENGINE_BUDGET_DEFAULT_MS, 2700000);
+  assert.equal(ENGINE_BUDGET_DEFAULT_MS, 3960000);
   assert.deepEqual({ ...ENGINE_TIMEOUTS_MS }, {
-    httpx: 60000, katana: 120000, ffuf: 120000, nuclei: 900000,
-    dalfox: 180000, sqlmap: 300000, commix: 180000, nikto: 240000,
-    zap: 600000,
+    httpx: 60000, katana: 120000, ffuf: 240000, nuclei: 900000,
+    dalfox: 180000, sqlmap: 600000, commix: 420000, nikto: 240000,
+    zap: 900000, nmap: 300000,
   });
   // Budget covers every per-engine cap: no engine starved, and
   // the full Nuclei tree (900s at 150 req/s) can complete rather
@@ -1144,7 +1146,9 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
     process.stdout.write(out.join('\\n') + '\\n');`);
   const zapBin = fakeEngine(dir, 'fake-zap.sh', `
     ${record('zap-args.json')}
-    const target = process.argv[process.argv.indexOf('-quickurl') + 1];
+    const plan = require('node:fs').readFileSync(process.argv[process.argv.indexOf('-autorun') + 1], 'utf8');
+    require('node:fs').writeFileSync(${JSON.stringify('zap-plan.txt')}, plan);
+    const target = (plan.match(/url: "([^"]+)"/) || [])[1];
     require('node:fs').writeFileSync('report.json', JSON.stringify({ site: [{ alerts: [
       { pluginid: '10020', name: 'Missing Anti-clickjacking Header', riskdesc: 'Medium (Low)',
         instances: [{ uri: target }, { uri: target + '?x=1' }] },
@@ -1191,7 +1195,7 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   const nucleiRow = byId(results, 'engine:nuclei');
   assert.equal(nucleiRow.status, 'finding');
   assert.match(nucleiRow.evidence, /engine:nuclei ran full http template tree/);
-  assert.match(nucleiRow.evidence, /63 template file\(s\) in tree, 3 excluded-tag, 60 eligible/);
+  assert.match(nucleiRow.evidence, /63 template file\(s\) in tree, 3 filtered out, 60 eligible/);
   assert.match(nucleiRow.evidence, /60 templates run, 56 matched, 4 blocked\/no match/);
   assert.deepEqual(
     (({ run, matched, blocked, partial, counted, ran }) =>
@@ -1205,20 +1209,18 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   assert.equal(results.filter((r) => r.checkId.startsWith('engine:nuclei:')).length, 50);
   assert.ok(results.some((r) => r.checkId.startsWith('engine:nuclei:missing-x-frame-options')));
 
-  // ZAP: exact headless quick-scan argv, report parsed, within-
+  // ZAP: automation-plan argv, report parsed, within-
   // engine dedupe, cross-engine clickjacking duplicate suppressed.
   const zapArgs = JSON.parse(fs.readFileSync(path.join(dir, 'zap-args.json'), 'utf8'));
   assert.equal(zapArgs[0], '-cmd');
   assert.equal(zapArgs[1], '-dir');
   assert.ok(zapArgs[2].endsWith('zap-home'), zapArgs[2]);
-  assert.deepEqual(zapArgs.slice(3, 6),
-    ['-quickurl', `${target}/`, '-quickprogress']);
-  assert.equal(zapArgs[6], '-quickout');
-  assert.ok(path.isAbsolute(zapArgs[7]) && zapArgs[7].endsWith('report.json'),
-    zapArgs[7]);
+  assert.equal(zapArgs[3], '-autorun');
+  assert.ok(path.isAbsolute(zapArgs[4]) && zapArgs[4].endsWith('plan.yaml'), zapArgs[4]);
+  assert.ok(!zapArgs.includes('-quickurl'), 'no quickurl scan');
   const zapRow = byId(results, 'engine:zap');
   assert.equal(zapRow.status, 'finding', zapRow.evidence);
-  assert.match(zapRow.evidence, /engine:zap ran headless quick scan/);
+  assert.match(zapRow.evidence, /engine:zap ran automation plan/);
   assert.match(zapRow.evidence, /4 alert instance\(s\) deduped by pluginid\+URL path to 2 finding\(s\)/);
   assert.match(zapRow.evidence, /1 row\(s\) emitted/);
   assert.match(zapRow.evidence, /1 duplicate\(s\) of finding\(s\) already reported by nuclei suppressed/);
@@ -1232,28 +1234,28 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   assert.match(zapFindings[0].checkId, /^engine:zap:40012-/);
   assert.match(zapFindings[0].evidence, /engine:zap actually ran/);
 
-  // ffuf: built-in expanded wordlist actually handed to the binary.
+  // ffuf: bundled SecLists wordlist actually handed to the binary.
   const ffufWords = JSON.parse(fs.readFileSync(path.join(dir, 'ffuf-words.json'), 'utf8'));
-  assert.equal(ffufWords.words, FFUF_WORDLIST.length);
+  assert.ok(ffufWords.words >= 4000, `bundled wordlist ${ffufWords.words} words`);
   const ffufRow = byId(results, 'engine:ffuf');
   assert.equal(ffufRow.status, 'finding', ffufRow.evidence);
   assert.match(ffufRow.evidence,
-    new RegExp(`built-in original ${FFUF_WORDLIST.length}-word list, rate 50/s`));
+    new RegExp(`bundled SecLists common-paths wordlist \\(\\d+ words\\), rate 50/s`));
   assert.match(ffufRow.evidence, /\/debug -> 200/);
   assert.equal(ffufRow.engineStats.unit, 'paths tried');
-  assert.equal(ffufRow.engineStats.run, FFUF_WORDLIST.length);
+  assert.equal(ffufRow.engineStats.run, ffufWords.words);
   assert.equal(ffufRow.engineStats.matched, 1);
-  assert.equal(ffufRow.engineStats.blocked, FFUF_WORDLIST.length - 1);
+  assert.equal(ffufRow.engineStats.blocked, ffufWords.words - 1);
   assert.equal(ffufRow.engineStats.counted, true);
 
-  // Progress: each engine reports engine-N-of-9 while it runs
+  // Progress: each engine reports engine-N-of-10 while it runs
   // (Nuclei is 4th), then the phase returns to abuse-limits.
-  assert.ok(phases.includes('engine-4-of-9'), phases.join(','));
-  assert.ok(phases.includes('engine-9-of-9'), phases.join(','));
+  assert.ok(phases.includes('engine-4-of-10'), phases.join(','));
+  assert.ok(phases.includes('engine-10-of-10'), phases.join(','));
   assert.equal(phases[phases.length - 1], 'abuse-limits');
 
   // Absent engines stay inconclusive; credentials reach no engine.
-  for (const tool of ['httpx', 'katana', 'dalfox', 'sqlmap', 'commix', 'nikto']) {
+  for (const tool of ['httpx', 'katana', 'dalfox', 'sqlmap', 'commix', 'nikto', 'nmap']) {
     assert.equal(byId(results, `engine:${tool}`).status, 'inconclusive', tool);
     assert.match(byId(results, `engine:${tool}`).evidence, new RegExp(`engine:${tool} absent`));
     assert.equal(byId(results, `engine:${tool}`).engineStats.ran, false, tool);
@@ -1267,10 +1269,10 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   // total is a minimum.
   const urlCounts = countsOf(results);
   assert.equal(urlCounts.builtInChecks, 150);
-  assert.equal(urlCounts.engineChecksRun, 60 + FFUF_WORDLIST.length);
+  assert.equal(urlCounts.engineChecksRun, 60 + ffufWords.words);
   assert.equal(urlCounts.engineMatched, 57);
-  assert.equal(urlCounts.engineBlocked, 4 + FFUF_WORDLIST.length - 1);
-  assert.equal(urlCounts.totalChecks, 150 + 60 + FFUF_WORDLIST.length);
+  assert.equal(urlCounts.engineBlocked, 4 + ffufWords.words - 1);
+  assert.equal(urlCounts.totalChecks, 150 + 60 + ffufWords.words);
   assert.equal(urlCounts.totalIsMinimum, true);
   assert.equal(urlCounts.listedChecks, results.length);
   const argvBlob = ['nuclei-args.json', 'zap-args.json', 'ffuf-args.json']
@@ -1304,7 +1306,7 @@ test('fake ZAP timeout / no report is inconclusive, never a pass', async (t) => 
   });
   const zapRow = byId(results, 'engine:zap');
   assert.equal(zapRow.status, 'inconclusive', zapRow.evidence);
-  assert.match(zapRow.evidence, /engine:zap ran headless quick scan/);
+  assert.match(zapRow.evidence, /engine:zap ran automation plan/);
   assert.match(zapRow.evidence, /no report\.json \(timed out\)/);
   assert.equal(results.filter((r) => r.checkId.startsWith('engine:zap:')).length, 0);
 });
@@ -1346,6 +1348,123 @@ test('fake Nuclei timeout with no matches is inconclusive, never blocked', async
   assert.equal(countsOf(results).totalIsMinimum, true);
   assert.equal(countsOf(results).engineChecksRun, 0);
 });
+
+
+test('engine depth: options, parsers, ZAP plan, filtered Nuclei count', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const o = normalizeEngineOptions({
+    nucleiTags: ['CVE', 'bad tag!', 'cve'], nucleiSeverity: ['critical', 'nope'],
+    sqlmapLevel: 9, sqlmapRisk: 2, sqlmapDbms: 'MySQL', zapPolicy: 'x',
+    nmapTopPorts: 200,
+  });
+  assert.deepEqual(o.nucleiTags, ['cve']);
+  assert.deepEqual(o.nucleiSeverity, ['critical']);
+  assert.equal(o.sqlmapLevel, 3, 'out-of-range level falls back to deep default');
+  assert.equal(o.sqlmapDbms, 'mysql');
+  assert.equal(o.zapPolicy, 'high-strength');
+
+  const detail = parseSqlmapDetail([
+    'Parameter: id (GET)', '    Type: boolean-based blind',
+    "    Title: AND boolean-based blind - WHERE or HAVING clause",
+    'back-end DBMS: MySQL >= 5.0',
+  ].join('\n'));
+  assert.equal(detail.dbms, 'MySQL >= 5.0');
+  assert.equal(detail.points[0].param, 'id');
+  assert.match(detail.points[0].type, /boolean-based/);
+
+  const nmap = parseNmapXml(`<?xml version="1.0"?><nmaprun><host><ports>
+    <port protocol="tcp" portid="443"><state state="open"/><service name="https" product="nginx" version="1.25"/><script id="ssl-cert" output="x"/></port>
+    <port protocol="tcp" portid="3306"><state state="open"/><service name="mysql" product="MySQL" version="8.0"/></port>
+    <port protocol="tcp" portid="22"><state state="closed"/><service name="ssh"/></port>
+    </ports></host></nmaprun>`);
+  assert.equal(nmap.open.length, 2);
+  assert.equal(nmap.open[0].product, 'nginx');
+  assert.deepEqual(nmap.open[0].scripts, ['ssl-cert']);
+  assert.equal(parseNmapXml('nope'), null);
+
+  const plan = buildZapPlan({
+    target: 'https://example.com/app', policy: 'high-strength',
+    authHeaders: [['Cookie', 'session=abc']], reportDir: '/tmp/zap-out',
+  });
+  assert.match(plan, /type: spider/);
+  assert.match(plan, /type: activeScan/);
+  assert.match(plan, /defaultStrength: high/);
+  assert.match(plan, /defaultThreshold: low/);
+  assert.match(plan, /replacer/);
+  assert.match(plan, /session=abc/);
+  assert.ok(!plan.includes('quickurl'));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pangoline-nuclei-filter-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tpl = (name, tags, sev) => fs.writeFileSync(path.join(dir, name),
+    `id: ${name}\ninfo:\n  name: X\n  severity: ${sev}\n  tags: ${tags}\n`);
+  tpl('a.yaml', 'cve,exposure', 'critical');
+  tpl('b.yaml', 'cve', 'low');
+  tpl('c.yaml', 'exposure', 'critical');
+  tpl('d.yaml', 'cve,dos', 'critical');
+  assert.deepEqual(countNucleiTemplatesFiltered([dir],
+    { tags: ['cve'], severity: ['critical'] }),
+    { total: 4, excluded: 3, eligible: 1 });
+  assert.equal(countNucleiTemplatesFiltered([dir], {}).eligible, 3);
+});
+
+test('fake injection/nmap engines: multiple params, level/risk, open ports', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const target = await fixtureServer(t, { protected: false });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pangoline-fake-injection-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = (name) => `require('node:fs').appendFileSync(${JSON.stringify(path.join(dir, name))}, JSON.stringify(process.argv.slice(2)) + '\\n');`;
+  const sqlmapBin = fakeEngine(dir, 'fake-sqlmap', `
+    ${log('sqlmap-args.jsonl')}
+    const p = process.argv[process.argv.indexOf('-p') + 1];
+    if (p === 'id') process.stdout.write('Parameter: id (GET)\\n    Type: boolean-based blind\\n    Title: AND boolean-based blind\\nback-end DBMS: MySQL\\n');
+    else process.stdout.write('all tested parameters do not appear to be injectable\\n');`);
+  const commixBin = fakeEngine(dir, 'fake-commix', `
+    ${log('commix-args.jsonl')}
+    process.stdout.write('the target does not seem to be injectable\\n');`);
+  const nmapBin = fakeEngine(dir, 'fake-nmap', `
+    ${log('nmap-args.jsonl')}
+    const out = process.argv[process.argv.indexOf('-oX') + 1];
+    require('node:fs').writeFileSync(out, '<?xml version="1.0"?><nmaprun><host><ports>'
+      + '<port protocol="tcp" portid="80"><state state="open"/><service name="http" product="nginx" version="1.25"/></port>'
+      + '<port protocol="tcp" portid="3306"><state state="open"/><service name="mysql"/></port>'
+      + '</ports></host></nmaprun>');`);
+  const { results } = await runUrlSecurityTest({
+    url: `${target}/search?q=hello&id=1&next=/home`, allowLocal: true,
+    engineOptions: { nucleiTags: ['cve'], sqlmapDbms: 'mysql' },
+    env: {
+      HOME: dir, PANGOLINE_SQLMAP_BIN: sqlmapBin,
+      PANGOLINE_COMMIX_BIN: commixBin, PANGOLINE_NMAP_BIN: nmapBin,
+    },
+  });
+  const sqlArgs = fs.readFileSync(path.join(dir, 'sqlmap-args.jsonl'), 'utf8')
+    .trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(sqlArgs.length >= 2, `sqlmap tested ${sqlArgs.length} params, not one`);
+  assert.ok(sqlArgs.every((a) => a.includes('--level=3') && a.includes('--risk=2')
+    && a.includes('--dbms=mysql')), JSON.stringify(sqlArgs));
+  const sqlRow = byId(results, 'engine:sqlmap');
+  assert.equal(sqlRow.status, 'finding', sqlRow.evidence);
+  assert.match(sqlRow.evidence, /boolean-based blind/);
+  assert.match(sqlRow.evidence, /DBMS MySQL/);
+  assert.equal(sqlRow.engineStats.run, sqlArgs.length);
+  assert.equal(sqlRow.engineStats.matched, 1);
+  const commixArgs = fs.readFileSync(path.join(dir, 'commix-args.jsonl'), 'utf8')
+    .trim().split('\n').map((l) => JSON.parse(l));
+  assert.ok(commixArgs.length >= 2, 'commix multiple params');
+  assert.ok(commixArgs.every((a) => a.includes('--level=2')));
+  assert.equal(byId(results, 'engine:commix').status, 'blocked');
+  const nmapRow = byId(results, 'engine:nmap');
+  assert.equal(nmapRow.status, 'finding', nmapRow.evidence);
+  assert.match(nmapRow.evidence, /3306\/tcp mysql/);
+  assert.match(nmapRow.evidence, /unexpected open port/);
+  assert.equal(nmapRow.engineStats.run, 200);
+  assert.equal(nmapRow.engineStats.matched, 1);
+});
+
 
 // ---------- run log: actor, RBAC, audit, export, retention ----------
 
@@ -1939,7 +2058,7 @@ test('backend web UI: submit URL form, Deep only, full count, audit export', asy
     'id="secPresetMedusa"', 'data-secpreset="https://medusa-test.credestate.cloud"',
     '>Medusa</button>', 'secUrl.value = secPreset.dataset.secpreset',
     'I own / am authorized to test this asset', 'Run Deep test',
-    '159 checks + 9 URL engines', 'checks counted', 'Vulnerability found',
+    '160 checks + 10 URL engines', 'checks counted', 'Vulnerability found',
     'External engines ', 'secPhase(r.phase)',
     'Export log (CSV)', 'audit log', "profile: 'deep-deterministic'",
     "authorized: true"]) {

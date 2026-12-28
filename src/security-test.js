@@ -84,11 +84,11 @@ const LIMITS = Object.freeze({
   deepMaxRequests: 900,
   deepConcurrency: 3,
   // Soft deadline for the whole deep run: built-in phases plus the
-  // 2700s external-engine budget (see runExternalEngines) must both
-  // fit, so 60 minutes. This is a cap, not the expected duration:
+  // external-engine budget (see runExternalEngines) must both
+  // fit, so 75 minutes. This is a cap, not the expected duration:
   // at the raised engine rates a responsive target finishes far
   // sooner; the cap only stops a hung/slow target running forever.
-  deepDeadlineMs: 60 * 60 * 1000,
+  deepDeadlineMs: 75 * 60 * 1000,
   deepMaxPages: 40,
   deepMaxParams: 12,
 });
@@ -398,7 +398,7 @@ const header = (res, name) => {
 async function runUrlSecurityTest({
   url: rawUrl, profile = PROFILE, allowLocal = false,
   lookup = defaultLookup, onResult = null, onPhase = null,
-  testAccounts = [], env = process.env,
+  testAccounts = [], env = process.env, engineOptions = {},
   deadlineMs = LIMITS.deepDeadlineMs,
   timeoutMs = LIMITS.timeoutMs, maxRequests = null,
 } = {}) {
@@ -700,7 +700,7 @@ async function runUrlSecurityTest({
     try {
       await runDeepProbes({
         prober, finalUrl, at, base, emit, onPhase, testAccounts, env,
-        concurrency, notFound, notFoundHash, allowLocal,
+        concurrency, notFound, notFoundHash, allowLocal, engineOptions: normalizeEngineOptions(engineOptions),
         deadline: Date.now() + deadlineMs,
       });
     } finally {
@@ -1024,7 +1024,8 @@ const DEEP_CHECKS = [
   ['abuse-limits', 'engine:sqlmap', 'external-engine', 'External engine: sqlmap (SQL injection, GPL separate process)', 'high', 'Use parameterised queries; install sqlmap or set PANGOLINE_SQLMAP_BIN.'],
   ['abuse-limits', 'engine:commix', 'external-engine', 'External engine: commix (command injection, GPL separate process)', 'high', 'Never pass user input to a shell; install commix or set PANGOLINE_COMMIX_BIN.'],
   ['abuse-limits', 'engine:nikto', 'external-engine', 'External engine: nikto (server misconfig, GPL separate process)', 'medium', 'Fix nikto items; install nikto or set PANGOLINE_NIKTO_BIN.'],
-  ['abuse-limits', 'engine:zap', 'external-engine', 'External engine: OWASP ZAP (headless quick scan)', 'medium', 'Review ZAP alerts; install ZAP or set PANGOLINE_ZAP_BIN.'],
+  ['abuse-limits', 'engine:zap', 'external-engine', 'External engine: OWASP ZAP (automation plan, authenticated when test account supplied)', 'medium', 'Review ZAP alerts; install ZAP or set PANGOLINE_ZAP_BIN.'],
+  ['abuse-limits', 'engine:nmap', 'external-engine', 'External engine: Nmap (service/version + safe scripts)', 'medium', 'Close or firewall unexpected open ports; install nmap or set PANGOLINE_NMAP_BIN.'],
 ].map(([phase, id, category, title, severity, fix]) => Object.freeze({
   phase, id, category, title, severity, fix,
 }));
@@ -2469,6 +2470,7 @@ const EXTERNAL_ENGINES = [
   ['commix', 'PANGOLINE_COMMIX_BIN', ['commix']],
   ['nikto', 'PANGOLINE_NIKTO_BIN', ['nikto']],
   ['zap', 'PANGOLINE_ZAP_BIN', ['zap.sh', 'zap']],
+  ['nmap', 'PANGOLINE_NMAP_BIN', ['nmap']],
 ];
 // Per-engine wall-clock caps. The whole engine phase is also
 // capped by the engine budget (default 2700s = the sum of the
@@ -2477,11 +2479,11 @@ const EXTERNAL_ENGINES = [
 // earlier one and the full Nuclei tree can complete instead of
 // timing out partial.
 const ENGINE_TIMEOUTS_MS = Object.freeze({
-  httpx: 60000, katana: 120000, ffuf: 120000, nuclei: 900000,
-  dalfox: 180000, sqlmap: 300000, commix: 180000, nikto: 240000,
-  zap: 600000,
+  httpx: 60000, katana: 120000, ffuf: 240000, nuclei: 900000,
+  dalfox: 180000, sqlmap: 600000, commix: 420000, nikto: 240000,
+  zap: 900000, nmap: 300000,
 });
-const ENGINE_BUDGET_DEFAULT_MS = 2700000;
+const ENGINE_BUDGET_DEFAULT_MS = 3960000;
 // Raised engine rates (authorised target only; the authorisation
 // tick still gates every run). Nuclei 150/s + concurrency 25 are
 // Nuclei's own defaults and are what a full ~11.5k-template tree
@@ -2655,10 +2657,11 @@ const ENGINE_STATS_META = Object.freeze({
   ffuf: ['ffuf', 'paths tried', false],
   nuclei: ['Nuclei', 'templates', false],
   dalfox: ['dalfox', 'parameter test', false],
-  sqlmap: ['sqlmap', 'parameter test', false],
-  commix: ['commix', 'parameter test', false],
+  sqlmap: ['sqlmap', 'parameter tests', false],
+  commix: ['commix', 'parameter tests', false],
   nikto: ['nikto', 'items checked', false],
   zap: ['OWASP ZAP', 'rules', false],
+  nmap: ['Nmap', 'ports scanned', false],
   semgrep: ['Semgrep', 'rules', false],
   gitleaks: ['gitleaks', 'rules', false],
   trufflehog: ['trufflehog', 'detectors', false],
@@ -2904,17 +2907,212 @@ function resolveNucleiTemplates(ctx) {
   return null;
 }
 
+
+// ----- per-run engine options (exposed, validated, deterministic) -----
+const NUCLEI_SEVERITIES = ['info', 'low', 'medium', 'high', 'critical', 'unknown'];
+const SQLMAP_DBMS = ['mysql', 'mariadb', 'postgresql', 'mssql', 'oracle', 'sqlite', 'access', 'firebird', 'maxdb', 'sybase', 'db2', 'hsqldb', 'informix', 'mongodb', 'couchdb', 'cassandra', 'redshift', 'vertica', 'clickhouse', 'spanner', 'presto', 'altibase', 'mimer', 'cratdb', 'tidb', 'yugabytedb', 'cockroachdb'];
+function cleanTagList(value, max = 20) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.map((v) => String(v || '').trim().toLowerCase())
+    .filter((v) => /^[a-z0-9][a-z0-9._-]{0,63}$/.test(v)))].slice(0, max);
+}
+function normalizeEngineOptions(raw = {}) {
+  const o = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const intIn = (v, lo, hi, dflt) => (Number.isInteger(v) && v >= lo && v <= hi ? v : dflt);
+  const severity = cleanTagList(o.nucleiSeverity, 6)
+    .filter((v) => NUCLEI_SEVERITIES.includes(v));
+  return Object.freeze({
+    nucleiTags: cleanTagList(o.nucleiTags),
+    nucleiExcludeTags: cleanTagList(o.nucleiExcludeTags),
+    nucleiSeverity: severity,
+    sqlmapLevel: intIn(o.sqlmapLevel, 1, 5, 3),
+    sqlmapRisk: intIn(o.sqlmapRisk, 1, 3, 2),
+    sqlmapDbms: SQLMAP_DBMS.includes(String(o.sqlmapDbms || '').toLowerCase())
+      ? String(o.sqlmapDbms).toLowerCase() : null,
+    commixLevel: intIn(o.commixLevel, 1, 3, 2),
+    maxInjectionParams: intIn(o.maxInjectionParams, 1, 12, 8),
+    zapPolicy: ['default', 'high-strength'].includes(o.zapPolicy) ? o.zapPolicy : 'high-strength',
+    nmapTopPorts: intIn(o.nmapTopPorts, 10, 1000, 200),
+  });
+}
+// Template severity from info: block (for filtered eligible counts).
+function templateInfoSeverity(text) {
+  const m = String(text || '').match(/^\s+severity\s*:\s*['"]?([a-z]+)/mi);
+  return m ? m[1].toLowerCase() : 'unknown';
+}
+// Count eligible templates under tag/severity filters: a template
+// is eligible when it carries no excluded tag, carries at least one
+// included tag (when tags are given) and its severity is in the
+// severity list (when given). Same bounded walk as above.
+function countNucleiTemplatesFiltered(entries, { tags = [], excludeTags = [], severity = [] } = {}) {
+  const excludedTags = [...new Set([...NUCLEI_EXCLUDED_TAGS, ...excludeTags])];
+  let total = 0; let excluded = 0; let eligible = 0; let visited = 0;
+  const stack = [...entries];
+  try {
+    while (stack.length) {
+      const current = stack.pop(); visited += 1;
+      if (visited > 200000) return null;
+      const stat = fs.statSync(current);
+      if (stat.isDirectory()) {
+        for (const name of fs.readdirSync(current)) stack.push(path.join(current, name));
+      } else if (/\.ya?ml$/i.test(current)) {
+        total += 1;
+        const fd = fs.openSync(current, 'r');
+        try {
+          const buf = Buffer.alloc(Math.min(stat.size, 256 * 1024));
+          fs.readSync(fd, buf, 0, buf.length, 0);
+          const text = buf.toString('utf8');
+          const tplTags = templateInfoTags(text);
+          const sev = templateInfoSeverity(text);
+          if (tplTags.some((t) => excludedTags.includes(t))
+            || (tags.length && !tplTags.some((t) => tags.includes(t)))
+            || (severity.length && !severity.includes(sev))) excluded += 1;
+          else eligible += 1;
+        } finally { fs.closeSync(fd); }
+      }
+    }
+  } catch { return null; }
+  return { total, excluded, eligible };
+}
+// sqlmap injection-point detail (parameter, type, title, DBMS) —
+// names only, payloads/bodies never carried into evidence.
+function parseSqlmapDetail(out) {
+  const text = String(out || '');
+  const dbms = (text.match(/back-end DBMS:\s*([^\n]+)/i) || [])[1];
+  const points = [];
+  const re = /Parameter:\s*([^\s(]+)[^\n]*\n(?:\s+Type:\s*([^\n]+)\n)?(?:\s+Title:\s*([^\n]+)\n)?/g;
+  let m;
+  while ((m = re.exec(text)) && points.length < 20) {
+    points.push({ param: m[1].slice(0, 64),
+      type: m[2] ? m[2].trim().slice(0, 80) : null,
+      title: m[3] ? m[3].trim().slice(0, 120) : null });
+  }
+  return { dbms: dbms ? dbms.trim().slice(0, 80) : null, points };
+}
+// Nmap XML (-oX): open ports with service/product/version + script
+// ids. Script output bodies are never carried into evidence.
+function parseNmapXml(text) {
+  const xml = String(text || '');
+  if (!/<nmaprun/.test(xml)) return null;
+  const ports = [];
+  const re = /<port protocol="([^"]+)" portid="(\d+)">([\s\S]*?)<\/port>/g;
+  let m;
+  while ((m = re.exec(xml))) {
+    const body = m[3];
+    const state = (body.match(/<state state="([^"]+)"/) || [])[1] || 'unknown';
+    const svc = body.match(/<service name="([^"]*)"(?: product="([^"]*)")?(?: version="([^"]*)")?/);
+    const scripts = [...body.matchAll(/<script id="([^"]+)"/g)].map((x) => x[1]);
+    ports.push({ protocol: m[1], port: Number(m[2]), state,
+      service: svc ? svc[1] : '', product: svc && svc[2] ? svc[2] : '',
+      version: svc && svc[3] ? svc[3] : '', scripts });
+  }
+  const hostScripts = [...xml.matchAll(/<hostscript>[\s\S]*?<\/hostscript>/g)]
+    .flatMap((h) => [...h[0].matchAll(/<script id="([^"]+)"/g)].map((x) => x[1]));
+  return { ports, open: ports.filter((p) => p.state === 'open'), hostScripts };
+}
+// ZAP Automation Framework plan: context scoped to the authorised
+// origin, spider + passive wait + active scan with an explicit
+// policy definition, traditional-json report. When a test-account
+// session exists its cookie/bearer is injected via a replacer rule
+// (session material lives only in the tmp plan file, deleted with
+// the workdir; the password itself is never written anywhere).
+function buildZapPlan({ target, authHeaders = [], policy = 'high-strength', maxMinutes = 12, reportDir = '.' }) {
+  const u = new URL(target);
+  const esc = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const strength = policy === 'high-strength' ? 'high' : 'medium';
+  const threshold = policy === 'high-strength' ? 'low' : 'medium';
+  const replacer = authHeaders.length ? [
+    '  - type: replacer',
+    '    parameters:',
+    '      deleteAllRules: true',
+    '    rules:',
+    ...authHeaders.flatMap(([name, value], i) => [
+      `      - description: "pangoline-auth-${i}"`,
+      '        url: ""',
+      '        matchType: req_header',
+      `        matchString: "${esc(name)}"`,
+      '        matchRegex: false',
+      `        replacementString: "${esc(value)}"`,
+      '        initiators: []',
+    ]),
+  ] : [];
+  return [
+    'env:',
+    '  contexts:',
+    '    - name: pangoline',
+    '      urls:',
+    `        - "${esc(u.origin)}"`,
+    '      includePaths:',
+    `        - "${esc(u.origin)}/.*"`,
+    '      excludePaths: []',
+    '      authentication:',
+    '        method: manual',
+    '      sessionManagement:',
+    '        method: cookie',
+    '  parameters:',
+    '    failOnError: false',
+    '    failOnWarning: false',
+    '    progressToStdout: true',
+    'jobs:',
+    ...replacer,
+    '  - type: spider',
+    '    parameters:',
+    '      context: pangoline',
+    `      url: "${esc(target)}"`,
+    '      maxDepth: 5',
+    `      maxDuration: ${Math.max(1, Math.floor(maxMinutes / 3))}`,
+    '      acceptCookies: true',
+    '  - type: passiveScan-wait',
+    '    parameters:',
+    `      maxDuration: ${Math.max(1, Math.floor(maxMinutes / 6))}`,
+    '  - type: activeScan',
+    '    parameters:',
+    '      context: pangoline',
+    `      maxDuration: ${Math.max(1, Math.floor(maxMinutes / 2))}`,
+    '      maxRuleDuration: 5',
+    '      maxScanDurationInMins: ' + Math.max(1, Math.floor(maxMinutes / 2)),
+    '    policyDefinition:',
+    `      defaultStrength: ${strength}`,
+    `      defaultThreshold: ${threshold}`,
+    '      rules: []',
+    '  - type: report',
+    '    parameters:',
+    '      template: traditional-json',
+    `      reportDir: "${esc(reportDir)}"`,
+    '      reportFile: report.json',
+    '      reportTitle: Pangoline Security Test',
+    '',
+  ].join('\n');
+}
+
 async function runExternalEngines(ctx) {
   const { deep, emit, finalUrl, surface } = ctx;
   const env = ctx.env || {};
   const budgetMs = Number(env.PANGOLINE_EXTERNAL_ENGINE_BUDGET_MS) > 0
     ? Number(env.PANGOLINE_EXTERNAL_ENGINE_BUDGET_MS) : ENGINE_BUDGET_DEFAULT_MS;
   const engineDeadline = Math.min(ctx.deadline, Date.now() + budgetMs);
+  const engineOptions = normalizeEngineOptions(ctx.engineOptions || {});
   const paramTarget = (ctx.paramTargets || [])
     .find((t) => /^(q|search|query|id)$/i.test(t.param)) || (ctx.paramTargets || [])[0];
   const paramUrl = paramTarget ? paramTarget.url.toString() : finalUrl.toString();
   const paramLabel = paramTarget
     ? `${paramTarget.url.pathname}?${paramTarget.param}` : finalUrl.pathname;
+  // Injection engines test every discovered parameter (bounded),
+  // not one: deduped path?param, preferred names first.
+  const injectionTargets = (() => {
+    const seen = new Set(); const picked = [];
+    const all = [...(ctx.paramTargets || [])].sort((a, b) =>
+      (/^(q|search|query|id)$/i.test(b.param) ? 1 : 0)
+      - (/^(q|search|query|id)$/i.test(a.param) ? 1 : 0));
+    for (const t of all) {
+      const sig = `${t.url.pathname}?${t.param}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig); picked.push(t);
+      if (picked.length >= engineOptions.maxInjectionParams) break;
+    }
+    if (!picked.length && paramTarget) picked.push(paramTarget);
+    return picked;
+  })();
   // Cross-engine dedupe registry: normalised title/path -> engine
   // that emitted it first. Later duplicates are suppressed and
   // counted in that engine's summary evidence, never double rows.
@@ -3043,29 +3241,30 @@ async function runExternalEngines(ctx) {
         katanaStats];
     },
     async ffuf(bin, timeoutMs) {
+      // Real wordlist: bundled SecLists common-paths (4,751 words,
+      // engines/wordlists/common-paths.txt) by default; operator
+      // wordlist via PANGOLINE_FFUF_WORDLIST overrides; the small
+      // built-in list is only a last-resort fallback and is
+      // labelled as such. Word count is always reported.
+      const bundled = path.join(__dirname, '..', 'engines', 'wordlists', 'common-paths.txt');
       let wordlist = env.PANGOLINE_FFUF_WORDLIST;
       let wordlistNote = 'operator wordlist';
-      let wordCount = null; // paths tried when the run completes
+      let wordCount = null;
       let tempWordlist = null;
+      const countWords = (file) => fs.readFileSync(file, 'utf8').split('\n')
+        .filter((w) => w.trim() && !w.trim().startsWith('#')).length;
       if (wordlist && fs.existsSync(wordlist)) {
-        wordlist = path.resolve(wordlist); // engine child cwd is a tmp dir
+        wordlist = path.resolve(wordlist);
         try {
-          if (fs.statSync(wordlist).size <= 8 * 1024 * 1024) {
-            const words = fs.readFileSync(wordlist, 'utf8').split('\n')
-              .filter((w) => w.trim() && !w.trim().startsWith('#')).length;
-            wordCount = words;
-            wordlistNote = `operator wordlist (${words} word(s), PANGOLINE_FFUF_WORDLIST)`;
-          } else {
-            wordlistNote = 'operator wordlist (PANGOLINE_FFUF_WORDLIST, word count not determinable)';
-          }
+          wordCount = fs.statSync(wordlist).size <= 16 * 1024 * 1024 ? countWords(wordlist) : null;
+          wordlistNote = `operator wordlist (${wordCount == null ? 'count not determinable' : `${wordCount} words`}, PANGOLINE_FFUF_WORDLIST)`;
         } catch { wordlistNote = 'operator wordlist (PANGOLINE_FFUF_WORDLIST)'; }
+      } else if (fs.existsSync(bundled)) {
+        wordlist = bundled;
+        wordCount = countWords(bundled);
+        wordlistNote = `bundled SecLists common-paths wordlist (${wordCount} words)`;
       } else {
-        if (wordlist) {
-          wordlistNote = `built-in original ${FFUF_WORDLIST.length}-word list `
-            + '(PANGOLINE_FFUF_WORDLIST set but missing, not used)';
-        } else {
-          wordlistNote = `built-in original ${FFUF_WORDLIST.length}-word list`;
-        }
+        wordlistNote = `built-in original ${FFUF_WORDLIST.length}-word fallback list (bundled wordlist missing)`;
         wordCount = FFUF_WORDLIST.length;
         tempWordlist = path.join(require('node:os').tmpdir(),
           `pangoline-ffuf-${crypto.randomBytes(6).toString('hex')}.txt`);
@@ -3073,42 +3272,42 @@ async function runExternalEngines(ctx) {
         wordlist = tempWordlist;
       }
       try {
-        const maxTimeSec = Math.max(5, Math.min(100, Math.floor(timeoutMs / 1000) - 10));
+        const maxTimeSec = Math.max(5, Math.floor(timeoutMs / 1000) - 10);
         const { error, stdout } = await execEngine(bin, [
           '-u', `${finalUrl.origin}/FUZZ`, '-w', wordlist, '-json', '-s',
-          '-rate', String(ENGINE_RATE_LIMITS.ffuf), '-t', '10',
+          '-rate', String(ENGINE_RATE_LIMITS.ffuf), '-t', '20',
           '-timeout', '5', '-maxtime', String(maxTimeSec),
-          '-mc', '200,401,403',
-        ], timeoutMs);
+          '-mc', '200,401,403,405', '-ac',
+        ], timeoutMs, { maxBuffer: 16 * 1024 * 1024 });
         const hits = [];
         const seenHits = new Set();
-        for (const line of stdout.split('\n').slice(0, 1000)) {
+        for (const line of stdout.split('\n').slice(0, 5000)) {
           if (!line.trim()) continue;
           try {
             const parsed = JSON.parse(line);
             let word = parsed.input && parsed.input.FUZZ;
             if (word) {
-              // ffuf JSON encodes input values as base64.
               const decoded = Buffer.from(String(word), 'base64').toString('utf8');
               if (/^[A-Za-z0-9._/-]+$/.test(decoded)) word = decoded;
-              const hit = `/${String(word).replace(/^\/+/, '').slice(0, 60)} -> ${parsed.status}`;
+              const hit = `/${String(word).replace(/^\/+/, '').slice(0, 80)} -> ${parsed.status}`;
               if (!seenHits.has(hit)) { seenHits.add(hit); hits.push(hit); }
             }
           } catch { /* non-JSON line */ }
         }
-        const sensitiveHit = hits.some((h) => /\/(debug|backup|config|private|internal|metrics|adminer|phpmyadmin|console|terminal|shell|database|logs|audit|setup|install) /.test(h));
-        const ffufRun = timedOut(error) ? null : wordCount;
-        return [sensitiveHit ? 'finding' : timedOut(error) ? 'inconclusive' : 'blocked',
-          `engine:ffuf ran (${wordlistNote}, rate ${ENGINE_RATE_LIMITS.ffuf}/s): `
+        const sensitiveHit = hits.some((h) => /\/(debug|backup|config|private|internal|metrics|adminer|phpmyadmin|console|terminal|shell|database|logs|audit|setup|install|\.env|\.git)/.test(h));
+        const partial = timedOut(error);
+        const ffufRun = partial ? null : wordCount;
+        return [sensitiveHit ? 'finding' : partial ? 'inconclusive' : 'blocked',
+          `engine:ffuf ran (${wordlistNote}, rate ${ENGINE_RATE_LIMITS.ffuf}/s, autocalibrate): `
           + `${ffufRun == null ? 'paths tried not counted (partial or word count unknown)' : `${ffufRun} path(s) tried`}, `
-          + `${hits.length} hit(s)${hits.length ? `: ${hits.slice(0, 15).join(', ')}${hits.length > 15 ? `, +${hits.length - 15} more` : ''}` : ''}${timedOut(error) ? ' (timed out, partial)' : ''}`,
+          + `${hits.length} hit(s)${hits.length ? `: ${hits.slice(0, 15).join(', ')}${hits.length > 15 ? `, +${hits.length - 15} more` : ''}` : ''}${partial ? ' (timed out, partial)' : ''}`,
           makeEngineStats('ffuf', {
             ran: true, run: ffufRun, matched: hits.length,
             blocked: blockedOf(ffufRun, hits.length),
-            partial: timedOut(error), counted: ffufRun != null,
+            partial, counted: ffufRun != null,
             note: wordCount == null
               ? 'word count not determinable, not counted'
-              : timedOut(error)
+              : partial
                 ? `${wordCount} words in wordlist; timed out partial, paths tried not counted`
                 : `${wordCount} words in wordlist`,
           })];
@@ -3128,7 +3327,16 @@ async function runExternalEngines(ctx) {
           'engine:nuclei templates configured (PANGOLINE_NUCLEI_TEMPLATES) but the path does not exist, not run; built-in checks are not a Nuclei template run',
           notRunStats('nuclei', 'not run: templates path does not exist')];
       }
-      const tpl = countNucleiTemplates(resolved.entries);
+      const tpl = countNucleiTemplatesFiltered(resolved.entries, {
+        tags: engineOptions.nucleiTags,
+        excludeTags: engineOptions.nucleiExcludeTags,
+        severity: engineOptions.nucleiSeverity,
+      });
+      const filterNote = [
+        engineOptions.nucleiTags.length ? `tags=${engineOptions.nucleiTags.join(',')}` : null,
+        engineOptions.nucleiExcludeTags.length ? `exclude-tags=${engineOptions.nucleiExcludeTags.join(',')}` : null,
+        engineOptions.nucleiSeverity.length ? `severity=${engineOptions.nucleiSeverity.join(',')}` : null,
+      ].filter(Boolean).join(' ') || 'no tag/severity filter (all severities)';
       const templateCount = tpl ? tpl.total : null;
       const { error, stdout } = await execEngine(bin, [
         '-u', finalUrl.toString(), '-t', resolved.entries.join(','),
@@ -3138,7 +3346,9 @@ async function runExternalEngines(ctx) {
         // -nmhe: never silently skip the host after errors; a run
         // that cannot finish must time out partial, not fake done.
         '-nmhe', '-timeout', '5', '-retries', '0',
-        '-etags', 'intrusive,dos,fuzz',
+        '-etags', [...NUCLEI_EXCLUDED_TAGS, ...engineOptions.nucleiExcludeTags].join(','),
+        ...(engineOptions.nucleiTags.length ? ['-tags', engineOptions.nucleiTags.join(',')] : []),
+        ...(engineOptions.nucleiSeverity.length ? ['-severity', engineOptions.nucleiSeverity.join(',')] : []),
       ], timeoutMs, { maxBuffer: 16 * 1024 * 1024 });
       const { findings, rawCount, duplicates } = parseNucleiOutput(stdout);
       const treeNote = resolved.fullTree
@@ -3162,10 +3372,10 @@ async function runExternalEngines(ctx) {
       const nucleiBlocked = blockedOf(nucleiRun, matchedTemplates);
       return [findings.length ? 'finding' : partial ? 'inconclusive' : 'blocked',
         `engine:nuclei ran ${treeNote} (${resolved.source}) at ${ENGINE_RATE_LIMITS.nuclei} req/s, concurrency ${ENGINE_RATE_LIMITS.nucleiConcurrency}, `
-        + 'excluding intrusive/dos/fuzz tags: '
+        + `excluding intrusive/dos/fuzz tags, ${filterNote}: `
         + (templateCount == null
           ? 'template count not determinable; '
-          : `${templateCount} template file(s) in tree, ${tpl.excluded} excluded-tag, ${tpl.eligible} eligible; `)
+          : `${templateCount} template file(s) in tree, ${tpl.excluded} filtered out, ${tpl.eligible} eligible; `)
         + (nucleiRun == null
           ? `templates run not counted (partial), ${matchedTemplates} template(s) matched so far; `
           : `${nucleiRun} templates run, ${matchedTemplates} matched, ${nucleiBlocked} blocked/no match; `)
@@ -3177,8 +3387,8 @@ async function runExternalEngines(ctx) {
           ran: true, run: nucleiRun, matched: matchedTemplates,
           blocked: nucleiBlocked, partial, counted: nucleiRun != null,
           note: tpl
-            ? `${tpl.total} template files in tree, ${tpl.excluded} excluded-tag `
-              + `(intrusive/dos/fuzz), ${tpl.eligible} eligible`
+            ? `${tpl.total} template files in tree, ${tpl.excluded} filtered out `
+              + `(intrusive/dos/fuzz + ${filterNote}), ${tpl.eligible} eligible`
               + (partial ? '; partial, templates run not counted' : '; completed')
             : 'template count not determinable, not counted',
         })];
@@ -3214,50 +3424,94 @@ async function runExternalEngines(ctx) {
         })];
     },
     async sqlmap(bin, timeoutMs) {
-      const { error, stdout, stderr } = await execEngine(bin, [
-        '-u', paramUrl, ...(paramTarget ? ['-p', paramTarget.param] : []),
-        '--batch', '--level=1', '--risk=1', '--technique=BE', '--threads=4',
-        '--timeout=5', '--retries=0', '--flush-session', '--disable-coloring',
-        '--answers=follow=N',
-      ], timeoutMs);
-      const out = `${stdout}\n${stderr}`;
-      const vulnerable = /is vulnerable|appears to be.*injectable|Parameter:.*\n.*Type:/i.test(out);
-      const notInjectable = /all tested parameters do not appear to be injectable|not injectable/i.test(out);
-      const sqlmapNote = 'one parameter test; payload count not exposed, not claimed';
-      if (vulnerable) {
-        return ['finding', `engine:sqlmap ran on ${paramLabel} (level 1, risk 1, technique BE, separate GPL process): parameter reported injectable`,
-          makeEngineStats('sqlmap', { ran: true, run: 1, matched: 1, blocked: 0, counted: true, note: sqlmapNote })];
+      // Every discovered parameter (bounded), level/risk/dbms from
+      // engineOptions (defaults level 3, risk 2 — deep, not the old
+      // level1/risk1 one-param). Per-parameter verdicts + injection
+      // point detail (type/title/DBMS names only).
+      const targets = injectionTargets.length ? injectionTargets
+        : [{ url: finalUrl, param: null }];
+      const perTargetMs = Math.max(20000, Math.floor(timeoutMs / targets.length));
+      const rows = [];
+      let anyPartial = false;
+      for (const target of targets) {
+        const label = `${target.url.pathname}?${target.param || '(none)'}`;
+        const { error, stdout, stderr } = await execEngine(bin, [
+          '-u', target.url.toString(), ...(target.param ? ['-p', target.param] : []),
+          '--batch', `--level=${engineOptions.sqlmapLevel}`,
+          `--risk=${engineOptions.sqlmapRisk}`,
+          '--technique=BEUST', '--threads=4',
+          ...(engineOptions.sqlmapDbms ? [`--dbms=${engineOptions.sqlmapDbms}`] : []),
+          '--timeout=5', '--retries=0', '--flush-session', '--disable-coloring',
+          '--answers=follow=N', '--smart',
+        ], perTargetMs);
+        const out = `${stdout}\n${stderr}`;
+        const detail = parseSqlmapDetail(out);
+        const vulnerable = /is vulnerable|appears to be.*injectable/i.test(out) || detail.points.length > 0;
+        const notInjectable = /all tested parameters do not appear to be injectable|not injectable/i.test(out);
+        if (timedOut(error) && !vulnerable && !notInjectable) anyPartial = true;
+        rows.push({ label, vulnerable, notInjectable, detail,
+          partial: timedOut(error) && !vulnerable && !notInjectable });
       }
-      if (notInjectable) {
-        return ['blocked', `engine:sqlmap ran on ${paramLabel} (level 1, risk 1, technique BE, separate GPL process): not injectable`,
-          makeEngineStats('sqlmap', { ran: true, run: 1, matched: 0, blocked: 1, counted: true, note: sqlmapNote })];
-      }
-      return ['inconclusive',
-        `engine:sqlmap ran on ${paramLabel} but gave no clear verdict${timedOut(error) ? ' (timed out)' : ''}`,
-        makeEngineStats('sqlmap', { ran: true, partial: true, note: sqlmapNote })];
+      const vulnRows = rows.filter((r) => r.vulnerable);
+      const cleanRows = rows.filter((r) => !r.vulnerable && r.notInjectable);
+      const unknownRows = rows.filter((r) => !r.vulnerable && !r.notInjectable);
+      const detailNote = vulnRows.map((r) => `${r.label}: `
+        + (r.detail.points.map((pt) => [pt.type, pt.title].filter(Boolean).join(' / ') || 'injectable').join('; ')
+          || 'injectable')
+        + (r.detail.dbms ? `, DBMS ${r.detail.dbms}` : '')).join(' | ');
+      const note = `${rows.length} parameter test(s), level ${engineOptions.sqlmapLevel}, risk ${engineOptions.sqlmapRisk}`
+        + `${engineOptions.sqlmapDbms ? `, dbms=${engineOptions.sqlmapDbms}` : ', dbms auto-detect'}`
+        + (anyPartial ? '; partial (timeout on at least one parameter)' : '');
+      const status = vulnRows.length ? 'finding'
+        : unknownRows.length ? 'inconclusive' : 'blocked';
+      return [status,
+        `engine:sqlmap ran on ${rows.length} parameter(s) (${rows.map((r) => r.label).join(', ')}) `
+        + `(level ${engineOptions.sqlmapLevel}, risk ${engineOptions.sqlmapRisk}, technique BEUST`
+        + `${engineOptions.sqlmapDbms ? `, dbms=${engineOptions.sqlmapDbms}` : ''}, separate GPL process): `
+        + `${vulnRows.length} injectable, ${cleanRows.length} not injectable, ${unknownRows.length} no clear verdict`
+        + (detailNote ? `; injection point(s): ${detailNote}` : ''),
+        makeEngineStats('sqlmap', {
+          ran: true, run: rows.length, matched: vulnRows.length,
+          blocked: anyPartial ? null : cleanRows.length,
+          partial: anyPartial, counted: true, note,
+        })];
     },
     async commix(bin, timeoutMs) {
-      const { error, stdout, stderr } = await execEngine(bin, [
-        `--url=${paramUrl}`, ...(paramTarget ? ['-p', paramTarget.param] : []),
-        '--batch', '--level=1', '--timeout=5', '--retries=0', '--delay=0.02',
-        '--flush-session', '--skip-heuristics',
-      ], timeoutMs);
-      const out = `${stdout}\n${stderr}`;
-      const vulnerable = /is vulnerable|command injection.*found|injection point/i.test(out)
-        && !/not vulnerable|no injection/i.test(out);
-      const clean = /not vulnerable|no.*injection.*found|does not seem to be injectable/i.test(out);
-      const commixNote = 'one parameter test; payload count not exposed, not claimed';
-      if (vulnerable) {
-        return ['finding', `engine:commix ran on ${paramLabel} (level 1, separate GPL process): command injection reported`,
-          makeEngineStats('commix', { ran: true, run: 1, matched: 1, blocked: 0, counted: true, note: commixNote })];
+      const targets = injectionTargets.length ? injectionTargets
+        : [{ url: finalUrl, param: null }];
+      const perTargetMs = Math.max(20000, Math.floor(timeoutMs / targets.length));
+      const rows = [];
+      let anyPartial = false;
+      for (const target of targets) {
+        const label = `${target.url.pathname}?${target.param || '(none)'}`;
+        const { error, stdout, stderr } = await execEngine(bin, [
+          `--url=${target.url.toString()}`, ...(target.param ? ['-p', target.param] : []),
+          '--batch', `--level=${engineOptions.commixLevel}`,
+          '--timeout=5', '--retries=0', '--delay=0.02',
+          '--flush-session',
+        ], perTargetMs);
+        const out = `${stdout}\n${stderr}`;
+        const vulnerable = (/is vulnerable|command injection.*found|injection point/i.test(out)
+          && !/not vulnerable|no injection/i.test(out));
+        const clean = /not vulnerable|no.*injection.*found|does not seem to be injectable/i.test(out);
+        if (timedOut(error) && !vulnerable && !clean) anyPartial = true;
+        rows.push({ label, vulnerable, clean });
       }
-      if (clean) {
-        return ['blocked', `engine:commix ran on ${paramLabel} (level 1, separate GPL process): no command injection reported`,
-          makeEngineStats('commix', { ran: true, run: 1, matched: 0, blocked: 1, counted: true, note: commixNote })];
-      }
-      return ['inconclusive',
-        `engine:commix ran on ${paramLabel} but gave no clear verdict${timedOut(error) ? ' (timed out)' : ''}`,
-        makeEngineStats('commix', { ran: true, partial: true, note: commixNote })];
+      const vulnRows = rows.filter((r) => r.vulnerable);
+      const cleanRows = rows.filter((r) => !r.vulnerable && r.clean);
+      const unknownRows = rows.filter((r) => !r.vulnerable && !r.clean);
+      const note = `${rows.length} parameter test(s), level ${engineOptions.commixLevel}`
+        + (anyPartial ? '; partial (timeout on at least one parameter)' : '');
+      return [vulnRows.length ? 'finding' : unknownRows.length ? 'inconclusive' : 'blocked',
+        `engine:commix ran on ${rows.length} parameter(s) (${rows.map((r) => r.label).join(', ')}) `
+        + `(level ${engineOptions.commixLevel}, separate GPL process): `
+        + `${vulnRows.length} command-injectable${vulnRows.length ? ` (${vulnRows.map((r) => r.label).join(', ')})` : ''}, `
+        + `${cleanRows.length} clean, ${unknownRows.length} no clear verdict`,
+        makeEngineStats('commix', {
+          ran: true, run: rows.length, matched: vulnRows.length,
+          blocked: anyPartial ? null : cleanRows.length,
+          partial: anyPartial, counted: true, note,
+        })];
     },
     async nikto(bin, timeoutMs) {
       const maxTimeSec = Math.max(5, Math.min(200, Math.floor(timeoutMs / 1000) - 20));
@@ -3303,35 +3557,48 @@ async function runExternalEngines(ctx) {
         })];
     },
     async zap(bin, timeoutMs) {
-      // Headless quick scan in the tmp workdir (removed afterwards).
-      // -dir and -quickout must be absolute paths inside the workdir:
-      // a relative -quickout resolves against the ZAP install dir
-      // (unwritable in the Docker image) and no report is written.
-      // Target URL only in argv; no credentials, no API key.
-      // IPv4/localhost targets get preferIPv4Stack: some sandboxes
-      // reset Java's IPv6 loopback connections.
+      // Automation Framework plan (not -quickurl): context scoped
+      // to the authorised origin, spider, passive wait, active
+      // scan with explicit policy strength/threshold, json report.
+      // Authenticated when a test-account session succeeded: its
+      // cookie/bearer is injected via replacer in the tmp plan
+      // (deleted with workdir; password never written).
+      const session = (surface.sessions || []).find((x) => x.ok
+        && ((x.jar && x.jar.size) || x.bearer));
+      const authHeaders = [];
+      if (session) {
+        if (session.jar && session.jar.size) authHeaders.push(['Cookie', jarHeader(session.jar)]);
+        if (session.bearer) authHeaders.push(['Authorization', `Bearer ${session.bearer}`]);
+      }
       const ipv4Target = /^(\d+\.\d+\.\d+\.\d+|localhost)$/i.test(finalUrl.hostname);
-      const { error, files } = await execEngine(bin, (workDir) => [
-        '-cmd', '-dir', path.join(workDir, 'zap-home'),
-        '-quickurl', finalUrl.toString(),
-        '-quickprogress', '-quickout', path.join(workDir, 'report.json'),
-      ], timeoutMs, {
+      const maxMinutes = Math.max(2, Math.floor(timeoutMs / 60000) - 1);
+      const { error, files } = await execEngine(bin, (workDir) => {
+        fs.writeFileSync(path.join(workDir, 'plan.yaml'), buildZapPlan({
+          target: finalUrl.toString(), authHeaders,
+          policy: engineOptions.zapPolicy, maxMinutes, reportDir: workDir,
+        }));
+        return ['-cmd', '-dir', path.join(workDir, 'zap-home'),
+          '-autorun', path.join(workDir, 'plan.yaml')];
+      }, timeoutMs, {
         keepFiles: ['report.json'], maxBuffer: 8 * 1024 * 1024,
         extraEnv: ipv4Target
           ? { JAVA_TOOL_OPTIONS: '-Djava.net.preferIPv4Stack=true' } : {},
       });
       const reportText = files['report.json'];
-      const zapNote = 'rule count not exposed by ZAP report, not counted';
+      const authNote = session
+        ? `authenticated as test account ${session.label} (session injected, password not stored)`
+        : 'unauthenticated (no test-account session)';
+      const zapNote = `automation plan, policy ${engineOptions.zapPolicy}, ${authNote}; rule count not exposed by ZAP report, not counted`;
       if (reportText == null) {
         return ['inconclusive',
-          `engine:zap ran headless quick scan (-cmd -quickurl) but produced no report.json`
+          `engine:zap ran automation plan (spider + active scan, policy ${engineOptions.zapPolicy}, ${authNote}) but produced no report.json`
           + `${timedOut(error) ? ' (timed out)' : ''}; no verdict, not faked`,
           makeEngineStats('zap', { ran: true, partial: timedOut(error), note: zapNote })];
       }
       const parsed = parseZapReport(reportText);
       if (!parsed) {
         return ['inconclusive',
-          `engine:zap ran headless quick scan (-cmd -quickurl) but report.json was not parseable`
+          `engine:zap ran automation plan (policy ${engineOptions.zapPolicy}, ${authNote}) but report.json was not parseable`
           + `${timedOut(error) ? ' (timed out)' : ''}; no verdict, not faked`,
           makeEngineStats('zap', { ran: true, partial: timedOut(error), note: zapNote })];
       }
@@ -3339,15 +3606,13 @@ async function runExternalEngines(ctx) {
       const counts = emitEngineFindings('zap', findings, (finding) => result(
         `engine:zap:${finding.pluginId.replace(/[^A-Za-z0-9._-]+/g, '-')}${enginePathSuffix(finding.path)}`,
         'external-engine', `ZAP: ${finding.name}`, 'finding', finding.severity,
-        `engine:zap actually ran (headless quick scan, separate Apache-2.0 process): `
+        `engine:zap actually ran (automation plan active scan, policy ${engineOptions.zapPolicy}, ${authNote}, separate Apache-2.0 process): `
         + `plugin ${finding.pluginId} alert on ${finding.path} (alert body not stored)`,
         'Review the ZAP alert and remediate the matched surface.', 'engine'));
-      // A timed-out scan is partial: rows already parsed are real,
-      // but the summary verdict stays inconclusive.
       const status = timedOut(error) ? 'inconclusive'
         : findings.length ? 'finding' : 'blocked';
       return [status,
-        `engine:zap ran headless quick scan (-cmd -quickurl -quickout report.json, `
+        `engine:zap ran automation plan (spider + passive + active scan, policy ${engineOptions.zapPolicy}, ${authNote}, `
         + `separate Apache-2.0 process): ${rawCount} alert instance(s) deduped by `
         + `pluginid+URL path to ${findings.length} finding(s)`
         + `${duplicates ? ` (${duplicates} duplicate instance(s) collapsed)` : ''}`
@@ -3356,6 +3621,51 @@ async function runExternalEngines(ctx) {
         makeEngineStats('zap', {
           ran: true, matched: findings.length,
           partial: timedOut(error), note: zapNote,
+        })];
+    },
+    async nmap(bin, timeoutMs) {
+      // Service/version + safe default scripts on the authorised
+      // host only. TCP connect scan (-sT, no raw-socket privilege
+      // needed in container), top ports bounded, XML parsed.
+      // Finding = open port other than the target web port(s).
+      const host = finalUrl.hostname;
+      const webPorts = new Set([Number(finalUrl.port)
+        || (finalUrl.protocol === 'https:' ? 443 : 80), 80, 443]);
+      const { error, files } = await execEngine(bin, (workDir) => [
+        '-sT', '-sV', '--version-intensity', '5',
+        '-sC', '--script', 'banner,http-title,ssl-cert',
+        '--top-ports', String(engineOptions.nmapTopPorts),
+        '-T4', '--max-retries', '1', '--host-timeout',
+        `${Math.max(30, Math.floor(timeoutMs / 1000) - 10)}s`,
+        '-oX', path.join(workDir, 'nmap.xml'), '-oN', '-',
+        host,
+      ], timeoutMs, { keepFiles: ['nmap.xml'], maxBuffer: 8 * 1024 * 1024 });
+      const parsed = parseNmapXml(files['nmap.xml']);
+      if (!parsed) {
+        return ['inconclusive',
+          `engine:nmap ran service/version+safe-script scan on ${host} (top ${engineOptions.nmapTopPorts} ports) but produced no parseable XML`
+          + `${timedOut(error) ? ' (timed out)' : ''}; no verdict, not faked`,
+          makeEngineStats('nmap', { ran: true, partial: timedOut(error),
+            note: `top ${engineOptions.nmapTopPorts} ports; no XML, not counted` })];
+      }
+      const unexpected = parsed.open.filter((p) => !webPorts.has(p.port));
+      const openNote = parsed.open.map((p) => `${p.port}/${p.protocol} ${p.service}`
+        + `${p.product ? ` ${p.product}` : ''}${p.version ? ` ${p.version}` : ''}`
+        + `${p.scripts.length ? ` [scripts: ${p.scripts.join(',')}]` : ''}`).join('; ');
+      const partial = timedOut(error);
+      return [unexpected.length ? 'finding' : partial ? 'inconclusive' : 'blocked',
+        `engine:nmap ran service/version+safe-script scan on ${host} `
+        + `(top ${engineOptions.nmapTopPorts} ports, -sT -sV -sC banner/http-title/ssl-cert): `
+        + `${parsed.ports.length} port(s) reported, ${parsed.open.length} open`
+        + `${openNote ? `: ${openNote}` : ''}`
+        + `${unexpected.length ? `; unexpected open port(s) beyond web: ${unexpected.map((p) => p.port).join(', ')}` : '; no unexpected open ports'}`
+        + `${partial ? ' (timed out, partial)' : ''}`,
+        makeEngineStats('nmap', {
+          ran: true, run: partial ? null : engineOptions.nmapTopPorts,
+          matched: unexpected.length,
+          blocked: partial ? null : engineOptions.nmapTopPorts - unexpected.length,
+          partial, counted: !partial,
+          note: `top ${engineOptions.nmapTopPorts} ports, ${parsed.open.length} open, ${unexpected.length} unexpected`,
         })];
     },
   };
@@ -4854,7 +5164,9 @@ module.exports = {
   DEEP_CHECKS, DEEP_PHASES, SENSITIVE_PATHS,
   ENGINE_TIMEOUTS_MS, ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS,
   ENGINE_FINDING_ROW_CAP,
-  FFUF_WORDLIST, parseNucleiOutput, parseZapReport,
+  FFUF_WORDLIST, parseNucleiOutput, parseZapReport, parseNmapXml,
+  parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
+  countNucleiTemplatesFiltered, EXTERNAL_ENGINES,
   normalizeEngineFindingKey, resolveNucleiTemplates, countTemplateFiles,
   countNucleiTemplates, templateInfoTags, makeEngineStats, ENGINE_STATS_META,
   SecurityTestError, isBlockedIp, isLocalHostname, validateTargetUrl,

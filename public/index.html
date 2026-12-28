@@ -265,7 +265,7 @@ textarea.err{border-color:var(--bad)}
 /* Backend Admin — approved layout, real backend data only.
    Every number and row comes from the operator API. Empty means
    empty; a demo workspace is labelled demo and can be deleted. */
-var S = { screen: 'overview', ws: 'all', sigFilter: 'All', secRunId: null, secUrl: '', secAuth: false, secWs: '', secRepo: '', secGhAuth: false, secGhWs: '', secGhToken: '' };
+var S = { screen: 'overview', ws: 'all', sigFilter: 'All', secRunId: null, secUrl: '', secAuth: false, secWs: '', secRepo: '', secGhAuth: false, secGhWs: '', secGhToken: '', secNucleiTags: '', secNucleiSeverity: '' };
 var D = { workspaces: [], status: null, signals: null, tokens: null,
   renewals: null, anchors: null, settings: null, emergency: {},
   secRuns: null, secDetail: null };
@@ -692,12 +692,17 @@ function scrSecurity() {
   var ghWsOpts = '<option value="">No workspace</option>' + D.workspaces.map(function (w) {
     return '<option value="' + esc(w.id) + '"' + (S.secGhWs === w.id ? ' selected' : '') + '>'
       + esc(w.name) + '</option>'; }).join('');
-  h += '<div class="panel"><h2>Test a URL <span class="right">159 checks + 9 URL engines</span></h2>'
+  h += '<div class="panel"><h2>Test a URL <span class="right">160 checks + 10 URL engines</span></h2>'
     + '<div class="formgrid">'
     + '<div class="field" style="margin:0"><label for="secUrl">URL</label>'
     + '<input id="secUrl" type="url" placeholder="https://your-app.example.com" value="' + esc(S.secUrl) + '"></div>'
     + '<div class="field" style="margin:0"><label for="secWs">Workspace</label>'
     + '<select id="secWs">' + wsOpts + '</select></div></div>'
+    + '<div class="formgrid" style="margin-top:10px">'
+    + '<div class="field" style="margin:0"><label for="secNucleiTags">Nuclei tags (optional)</label>'
+    + '<input id="secNucleiTags" type="text" placeholder="cve,exposure" value="' + esc(S.secNucleiTags) + '"></div>'
+    + '<div class="field" style="margin:0"><label for="secNucleiSeverity">Nuclei severity (optional)</label>'
+    + '<input id="secNucleiSeverity" type="text" placeholder="critical,high" value="' + esc(S.secNucleiSeverity) + '"></div></div>'
     + '<label class="checkrow"><input id="secAuth" type="checkbox"' + (S.secAuth ? ' checked' : '')
     + '> I own / am authorized to test this asset</label>'
     + '<div class="actions"><button class="btn sm" id="secPresetMedusa" type="button"'
@@ -831,7 +836,7 @@ function scrHelp() {
     + row('Licences', 'Renewal needs operator approval.')
     + row('Tokens', 'One action, one device, 15 min max.')
     + row('Emergency', 'Lock from Desktop. Release here or Desktop.')
-    + row('Security Test', 'Deep only. URL: 9 engines. Code: 6 engines. Runs in audit log.')
+    + row('Security Test', 'Deep only. URL: 10 engines. Code: 6 engines. Runs in audit log.')
     + row('Step-up', 'Password again for sensitive actions.')
     + '</div></div>';
 }
@@ -885,6 +890,9 @@ function bind() {
   if (secUrl && secAuth && secRun) {
     var secGate = function () {
       S.secUrl = secUrl.value; S.secAuth = secAuth.checked;
+      var nt = $('secNucleiTags'), ns = $('secNucleiSeverity');
+      if (nt) S.secNucleiTags = nt.value;
+      if (ns) S.secNucleiSeverity = ns.value;
       if (secWs) S.secWs = secWs.value;
       secRun.disabled = !(S.secAuth && S.secUrl.trim());
     };
@@ -904,6 +912,11 @@ function bind() {
         var body = { targetType: 'url', url: S.secUrl.trim(), authorized: true,
           profile: 'deep-deterministic' };
         if (S.secWs) body.workspaceId = S.secWs;
+        var splitOpt = function (v) { return v.split(',').map(function (x) { return x.trim(); }).filter(Boolean); };
+        var eo = {};
+        if (S.secNucleiTags.trim()) eo.nucleiTags = splitOpt(S.secNucleiTags);
+        if (S.secNucleiSeverity.trim()) eo.nucleiSeverity = splitOpt(S.secNucleiSeverity);
+        if (Object.keys(eo).length) body.engineOptions = eo;
         var data = await api('/api/security-test/runs', { method: 'POST', body: body });
         S.secRunId = data.run.id; S.secAuth = false;
         toast('Deep test started');

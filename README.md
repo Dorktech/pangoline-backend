@@ -955,14 +955,14 @@ Deterministic probes only — no LLM, no AI service, no API key
   engines. Without 2 logged-in accounts, IDOR/BOLA is
   `inconclusive` with the reason stated.
 - **External engines** (all enabled by default):
-  httpx, katana, ffuf, Nuclei, dalfox, sqlmap, commix, nikto
-  and OWASP ZAP each run as a **separate external process**
+  httpx, katana, ffuf, Nuclei, dalfox, sqlmap, commix, nikto,
+  OWASP ZAP and Nmap each run as a **separate external process**
   when their binary
   is configured (`PANGOLINE_HTTPX_BIN`, `PANGOLINE_KATANA_BIN`,
   `PANGOLINE_FFUF_BIN`, `PANGOLINE_NUCLEI_BIN` +
   `PANGOLINE_NUCLEI_TEMPLATES`, `PANGOLINE_DALFOX_BIN`,
   `PANGOLINE_SQLMAP_BIN`, `PANGOLINE_COMMIX_BIN`,
-  `PANGOLINE_NIKTO_BIN`, `PANGOLINE_ZAP_BIN`) or auto-detected
+  `PANGOLINE_NIKTO_BIN`, `PANGOLINE_ZAP_BIN`, `PANGOLINE_NMAP_BIN`) or auto-detected
   in `/usr/local/bin`, `/usr/bin`, `$PANGOLINE_PENTEST_BIN_DIR`,
   or (dev mode) `~/workspace/tools/pentest/bin`. **In Docker all
   of them are already installed** in the image under `/opt/pentest`
@@ -971,15 +971,16 @@ Deterministic probes only — no LLM, no AI service, no API key
   `PANGOLINE_NUCLEI_TEMPLATES=/opt/pentest/nuclei-templates`) are
   preset — no operator install or runtime download. Outside
   Docker the operator installs the engines and sets the same
-  variables. Each engine is scoped to the authorised target or
-  one discovered parameter, at raised rates for a complete
+  variables. Each engine is scoped to the authorised target; injection
+  engines (sqlmap/commix) test every discovered parameter (bounded,
+  default 8), at raised rates for a complete
   real test (discovery/fuzz engines 50 req/s; Nuclei 150 req/s,
   concurrency 25 — Nuclei's own defaults, so the full
   ~11.5k-template tree finishes instead of timing out partial;
   host-error skipping disabled so a run cannot silently skip
   the target and still look complete) and time-capped per
   engine (Nuclei 900 s), with an overall external-engine
-  budget (default 2700 s, the sum of the per-engine caps,
+  budget (default 3960 s, the sum of the per-engine caps,
   `PANGOLINE_EXTERNAL_ENGINE_BUDGET_MS`). Results are
   labelled `engine:<tool>` and say plainly whether the engine
   ran; an absent engine is an `inconclusive` row naming the tool,
@@ -990,13 +991,19 @@ Deterministic probes only — no LLM, no AI service, no API key
   it; the runner's own exclusions (`intrusive,dos,fuzz` tags) and
   per-engine time caps still apply, so a run that hits its cap is
   reported as partial/timed out, never as a completed full-library
-  pass. ffuf uses a built-in original 234-word list unless
-  `PANGOLINE_FFUF_WORDLIST` is set. OWASP ZAP 2.17.1 is installed
-  headless in the image (`/opt/pentest/zap/zap.sh`, JRE included)
-  and is **driven headless** by this runner as a quick scan
-  (`zap.sh -cmd -dir <tmp>/zap-home -quickurl <target>
-  -quickprogress -quickout <tmp>/report.json`; target URL only,
-  no credentials); its alerts are parsed from that report,
+  pass. Per-run `engineOptions` expose Nuclei tag/exclude-tag/
+  severity filters (eligible count recomputed under the filter),
+  sqlmap level (default 3)/risk (default 2)/dbms, commix level
+  (default 2), ZAP policy and Nmap top-ports. ffuf uses the
+  bundled SecLists common-paths wordlist (4,751 words,
+  `engines/wordlists/common-paths.txt`, count reported) unless
+  `PANGOLINE_FFUF_WORDLIST` overrides it. OWASP ZAP 2.17.1 is
+  installed headless in the image and driven by an Automation
+  Framework plan (context scoped to the authorised origin, spider,
+  passive wait, active scan with explicit policy strength/threshold;
+  authenticated via the test-account session cookie/bearer injected
+  by replacer when a login succeeded — the password is never
+  written anywhere); its alerts are parsed from that report,
   deduped by plugin id + URL path, and the `engine:zap` row
   states the result plainly (a timed-out scan is partial and its
   summary stays `inconclusive`). Engine findings are deduped
@@ -1013,7 +1020,7 @@ Deterministic probes only — no LLM, no AI service, no API key
   |---|---|---|
   | Nuclei 3.11.1 + templates v10.5.4 (full library) | MIT | external process, full template tree at `/opt/pentest/nuclei-templates` |
   | httpx 1.13.1 / katana 1.9.0 / ffuf 2.3.0 / dalfox 2.13.2 | MIT | external process |
-  | OWASP ZAP 2.17.1 (headless + JRE) | Apache-2.0 | external process at `/opt/pentest/zap/zap.sh`, driven headless quick scan (`-cmd -quickurl`) |
+  | OWASP ZAP 2.17.1 (headless + JRE) | Apache-2.0 | external process at `/opt/pentest/zap/zap.sh`, driven by Automation Framework plan (`-cmd -autorun`, spider + active scan, authenticated when test account supplied) |
   | sqlmap 1.10.12 / commix 4.2 / nikto 2.6.1 | GPL (nikto databases: official-package terms, see notices) | external process only, no code copied; corresponding source in `/opt/pentest/src` |
   | Semgrep 1.190.0 (CE engine) | LGPL-2.1-or-later | external process, original Pangoline rules (45) — Semgrep-maintained registry rules are internal-use-only and are not bundled |
   | gitleaks 8.30.1 | MIT | external process, default rules, redacted output |
@@ -1021,6 +1028,7 @@ Deterministic probes only — no LLM, no AI service, no API key
   | trivy 0.77.0 | Apache-2.0 | external process, vuln/secret/misconfig, offline DB cache in image |
   | bandit 1.9.4 | Apache-2.0 | external process, 82 test ids |
   | ESLint 10.17.0 + eslint-plugin-security 4.2.1 + @typescript-eslint/parser 8.77.0 + TypeScript 5.9.3 | MIT / Apache-2.0 | external process, all 15 plugin rules over JS/TS, bundled config only |
+  | Nmap (Debian bookworm package) + SecLists common-paths wordlist | NPSL / MIT | external process, service/version + safe scripts on authorised host; wordlist bundled in `engines/wordlists/` |
   | Built-in deep checks | Pangoline original | method-class ideas only, attributed in code |
 - **GitHub target** (`{targetType:"github", repo:"owner/name",
   files:[{path, content}], authorized:true}`): deep static scan,
@@ -1116,8 +1124,8 @@ Deterministic probes only — no LLM, no AI service, no API key
   eligible templates (tree minus `intrusive`/`dos`/`fuzz`-tagged)
   only on a completed scan; a timed-out/truncated scan is
   `partial` with `run: null`. ffuf counts wordlist paths tried,
-  nikto its reported items checked, dalfox/sqlmap/commix one
-  parameter test each, Semgrep its rule files, bandit 82 test ids
+  nikto its reported items checked, dalfox one parameter test,
+  sqlmap/commix one test per parameter tested, Nmap top-ports scanned, Semgrep its rule files, bandit 82 test ids
   enabled, ESLint 15 rules. ZAP/gitleaks/trufflehog/trivy do not
   expose a rule count, so they are `counted: false`; httpx/katana
   are fingerprint/discovery (`excludedFromTotal: true`), not
