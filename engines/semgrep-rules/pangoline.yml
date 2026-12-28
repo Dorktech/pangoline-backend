@@ -1,0 +1,356 @@
+# Pangoline original Semgrep rules (Community Edition engine, LGPL-2.1).
+# These rules were written for Pangoline; they are NOT the
+# Semgrep-maintained registry/community rules, which are licensed
+# under the Semgrep Rules License v1.0 (internal business use only,
+# no redistribution or offering as a service) and therefore are not
+# bundled in the Pangoline image. An operator who holds the right
+# to use other rule packs may mount them and point
+# PANGOLINE_SEMGREP_RULES at that directory; see README.
+rules:
+  - id: pangoline-js-eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: eval/Function executes a string as code; remove dynamic code execution.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+  - id: pangoline-js-child-process-shell
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Shell command built from a non-literal value; use execFile with an argument array.
+    pattern-either:
+      - pattern: exec($X + ...)
+      - pattern: exec(`...${...}...`)
+      - pattern: execSync($X + ...)
+      - pattern: execSync(`...${...}...`)
+  - id: pangoline-js-innerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: innerHTML/document.write with a dynamic value is an XSS sink; use textContent or sanitise.
+    pattern-either:
+      - pattern: $EL.innerHTML = $X + ...
+      - pattern: $EL.innerHTML = `...${...}...`
+      - pattern: document.write(...)
+  - id: pangoline-js-dangerously-set-innerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: dangerouslySetInnerHTML bypasses React escaping; sanitise or render text.
+    pattern: dangerouslySetInnerHTML
+  - id: pangoline-js-sql-concat
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: SQL built by concatenation/interpolation; use parameterised queries.
+    pattern-either:
+      - pattern: $DB.query($X + ...)
+      - pattern: $DB.query(`...${...}...`)
+      - pattern: $DB.execute($X + ...)
+      - pattern: $DB.execute(`...${...}...`)
+      - pattern: $DB.raw(`...${...}...`)
+  - id: pangoline-js-tls-verify-off
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: TLS certificate verification disabled (rejectUnauthorized false).
+    pattern: "rejectUnauthorized: false"
+  - id: pangoline-js-weak-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: MD5/SHA1 via createHash is not suitable for passwords or integrity of secrets.
+    pattern-either:
+      - pattern: createHash("md5")
+      - pattern: createHash('md5')
+      - pattern: createHash("sha1")
+      - pattern: createHash('sha1')
+  - id: pangoline-js-math-random-secret
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Math.random is not a CSPRNG; never use it for tokens, codes or secrets.
+    patterns:
+      - pattern: Math.random()
+      - pattern-inside: |
+          $X = ...
+          ...
+      - metavariable-regex:
+          metavariable: $X
+          regex: (?i)(token|secret|otp|code|password|session)
+  - id: pangoline-js-jwt-decode-no-verify
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: jwt.decode does not verify the signature; use jwt.verify with pinned algorithms.
+    pattern: jwt.decode(...)
+  - id: pangoline-js-cors-wildcard-credentials
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Wildcard CORS origin; allow-list named origins, especially with credentials.
+    pattern-either:
+      - pattern: 'origin: "*"'
+      - pattern: "origin: '*'"
+  - id: pangoline-js-ssrf-fetch-request
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Server fetches a request-supplied URL (SSRF shape); allow-list outbound hosts.
+    pattern-either:
+      - pattern: fetch(req.$X)
+      - pattern: fetch(req.query.$X)
+      - pattern: fetch(req.body.$X)
+      - pattern: axios.get(req.$X)
+      - pattern: axios.get(req.query.$X)
+  - id: pangoline-js-open-redirect-request
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Redirect to a request-supplied URL (open redirect shape); allow-list destinations.
+    pattern-either:
+      - pattern: $RES.redirect(req.$X)
+      - pattern: $RES.redirect(req.query.$X)
+      - pattern: $RES.redirect(req.body.$X)
+  - id: pangoline-js-path-request
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request input used as a file path (traversal shape); confine to a base directory.
+    pattern-either:
+      - pattern: fs.readFile(req.$X, ...)
+      - pattern: fs.readFileSync(req.$X)
+      - pattern: $RES.sendFile(req.$X)
+      - pattern: fs.createReadStream(req.$X)
+  - id: pangoline-js-prototype-pollution-merge
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Merging a request object can pollute prototypes; block __proto__/constructor keys.
+    pattern-either:
+      - pattern: _.merge($X, req.body)
+      - pattern: _.merge($X, req.query)
+      - pattern: Object.assign($X, req.body)
+  - id: pangoline-py-pickle-loads
+    languages: [python]
+    severity: ERROR
+    message: pickle/marshal deserialization of data is code execution; use JSON.
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: marshal.loads(...)
+      - pattern: dill.loads(...)
+  - id: pangoline-py-yaml-unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: yaml.load without SafeLoader can construct arbitrary objects; use yaml.safe_load.
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader)
+      - pattern-not: yaml.load(..., Loader=SafeLoader)
+  - id: pangoline-py-shell-true
+    languages: [python]
+    severity: ERROR
+    message: subprocess with shell=True; use an argument list without a shell.
+    pattern-either:
+      - pattern: subprocess.call(..., shell=True)
+      - pattern: subprocess.run(..., shell=True)
+      - pattern: subprocess.Popen(..., shell=True)
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+  - id: pangoline-py-eval-exec
+    languages: [python]
+    severity: ERROR
+    message: eval/exec executes a string as code; remove dynamic code execution.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+  - id: pangoline-py-weak-hash
+    languages: [python]
+    severity: WARNING
+    message: MD5/SHA1 is not suitable for passwords or secret integrity.
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+  - id: pangoline-py-tls-verify-off
+    languages: [python]
+    severity: ERROR
+    message: TLS certificate verification disabled (verify=False).
+    pattern-either:
+      - pattern: requests.get(..., verify=False)
+      - pattern: requests.post(..., verify=False)
+      - pattern: requests.request(..., verify=False)
+      - pattern: $S.get(..., verify=False)
+      - pattern: $S.post(..., verify=False)
+  - id: pangoline-py-sql-format
+    languages: [python]
+    severity: ERROR
+    message: SQL built with string formatting/concatenation; use parameterised queries.
+    pattern-either:
+      - pattern: $CUR.execute($X % ...)
+      - pattern: $CUR.execute($X + ...)
+      - pattern: $CUR.execute(f"...")
+      - pattern: $CUR.execute("...".format(...))
+  - id: pangoline-py-flask-debug
+    languages: [python]
+    severity: WARNING
+    message: Flask/Django debug mode must never run in production.
+    pattern-either:
+      - pattern: $APP.run(..., debug=True)
+      - pattern: DEBUG = True
+  - id: pangoline-py-template-string-request
+    languages: [python]
+    severity: ERROR
+    message: Rendering a template string built from input is SSTI; pass input as data only.
+    pattern-either:
+      - pattern: render_template_string(...)
+      - pattern: Template($X).render(...)
+  - id: pangoline-go-tls-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: InsecureSkipVerify disables TLS certificate verification.
+    pattern: "InsecureSkipVerify: true"
+  - id: pangoline-go-shell-command
+    languages: [go]
+    severity: ERROR
+    message: Shell invoked via sh -c / bash -c; use exec.Command with fixed arguments.
+    pattern-either:
+      - pattern: exec.Command("sh", "-c", ...)
+      - pattern: exec.Command("bash", "-c", ...)
+  - id: pangoline-go-weak-hash
+    languages: [go]
+    severity: WARNING
+    message: MD5/SHA1 is not suitable for passwords or secret integrity.
+    pattern-either:
+      - pattern: md5.New()
+      - pattern: md5.Sum(...)
+      - pattern: sha1.New()
+      - pattern: sha1.Sum(...)
+  - id: pangoline-go-sql-sprintf
+    languages: [go]
+    severity: ERROR
+    message: SQL built with fmt.Sprintf; use parameterised queries.
+    pattern-either:
+      - pattern: $DB.Query(fmt.Sprintf(...))
+      - pattern: $DB.Exec(fmt.Sprintf(...))
+      - pattern: $DB.QueryRow(fmt.Sprintf(...))
+  - id: pangoline-java-object-input-stream
+    languages: [java]
+    severity: ERROR
+    message: Java native deserialization (ObjectInputStream) of untrusted data is code execution.
+    pattern: new ObjectInputStream(...)
+  - id: pangoline-java-runtime-exec
+    languages: [java]
+    severity: WARNING
+    message: Runtime.exec/ProcessBuilder with a dynamic command is a command-injection shape.
+    pattern-either:
+      - pattern: Runtime.getRuntime().exec($X + ...)
+      - pattern: new ProcessBuilder($X + ...)
+  - id: pangoline-java-weak-hash
+    languages: [java]
+    severity: WARNING
+    message: MD5/SHA1 via MessageDigest is not suitable for passwords or secret integrity.
+    pattern-either:
+      - pattern: MessageDigest.getInstance("MD5")
+      - pattern: MessageDigest.getInstance("SHA1")
+      - pattern: MessageDigest.getInstance("SHA-1")
+  - id: pangoline-java-sql-concat
+    languages: [java]
+    severity: ERROR
+    message: SQL built by concatenation; use PreparedStatement with bound values.
+    pattern-either:
+      - pattern: $STMT.executeQuery($X + ...)
+      - pattern: $STMT.execute($X + ...)
+      - pattern: $STMT.executeUpdate($X + ...)
+  - id: pangoline-php-eval-request
+    languages: [php]
+    severity: ERROR
+    message: eval/assert/create_function on request input is a backdoor pattern.
+    pattern-either:
+      - pattern: eval($_GET[...])
+      - pattern: eval($_POST[...])
+      - pattern: eval($_REQUEST[...])
+      - pattern: assert($_GET[...])
+      - pattern: create_function(..., $_REQUEST[...])
+  - id: pangoline-php-unserialize-request
+    languages: [php]
+    severity: ERROR
+    message: unserialize of request data is object injection; use json_decode.
+    pattern-either:
+      - pattern: unserialize($_GET[...])
+      - pattern: unserialize($_POST[...])
+      - pattern: unserialize($_COOKIE[...])
+      - pattern: unserialize($_REQUEST[...])
+  - id: pangoline-php-shell-request
+    languages: [php]
+    severity: ERROR
+    message: Shell function called with request input; use escapeshellarg or avoid the shell.
+    pattern-either:
+      - pattern: shell_exec($_GET[...])
+      - pattern: system($_GET[...])
+      - pattern: exec($_POST[...])
+      - pattern: passthru($_REQUEST[...])
+  - id: pangoline-php-include-request
+    languages: [php]
+    severity: ERROR
+    message: Including a request-named file is file inclusion; allow-list include paths.
+    pattern-either:
+      - pattern: include $_GET[...]
+      - pattern: include_once $_GET[...]
+      - pattern: require $_REQUEST[...]
+      - pattern: require_once $_POST[...]
+  - id: pangoline-ruby-marshal-load
+    languages: [ruby]
+    severity: ERROR
+    message: Marshal.load/YAML.unsafe_load of data is code execution; use JSON/safe_load.
+    pattern-either:
+      - pattern: Marshal.load(...)
+      - pattern: YAML.unsafe_load(...)
+      - pattern: YAML.load(...)
+  - id: pangoline-ruby-eval-params
+    languages: [ruby]
+    severity: ERROR
+    message: eval/system with request params is code/command execution of input.
+    pattern-either:
+      - pattern: eval(params[...])
+      - pattern: system(params[...])
+      - pattern: exec(params[...])
+  - id: pangoline-generic-private-key
+    languages: [generic]
+    severity: ERROR
+    message: Private key material committed in source; remove and rotate it.
+    pattern-regex: -----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----
+  - id: pangoline-generic-cloud-key
+    languages: [generic]
+    severity: ERROR
+    message: Cloud access key committed in source; remove and rotate it.
+    pattern-regex: \b(AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b
+  - id: pangoline-generic-vcs-token
+    languages: [generic]
+    severity: ERROR
+    message: VCS/chat token committed in source; remove and revoke it.
+    pattern-regex: \b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b
+  - id: pangoline-generic-stripe-key
+    languages: [generic]
+    severity: ERROR
+    message: Stripe secret key committed in source; remove and rotate it.
+    pattern-regex: \b(sk|rk)_(live|test)_[A-Za-z0-9]{16,}\b
+  - id: pangoline-generic-docker-root-latest
+    languages: [generic]
+    severity: WARNING
+    message: Dockerfile runs as root or uses an unpinned :latest base image.
+    paths:
+      include:
+        - "**/Dockerfile*"
+    pattern-regex: (?im)^(USER\s+root\b|FROM\s+\S+:latest\b)
+  - id: pangoline-generic-k8s-privileged
+    languages: [generic]
+    severity: ERROR
+    message: Privileged/root/host-network Kubernetes configuration.
+    paths:
+      include:
+        - "**/*.yaml"
+        - "**/*.yml"
+    pattern-regex: privileged:\s*true|runAsUser:\s*0\b|hostNetwork:\s*true
+  - id: pangoline-generic-ci-write-all
+    languages: [generic]
+    severity: WARNING
+    message: CI permissions write-all is over-privileged; scope permissions per job.
+    paths:
+      include:
+        - "**/.github/workflows/*.yaml"
+        - "**/.github/workflows/*.yml"
+    pattern-regex: permissions:\s*write-all
+  - id: pangoline-generic-tls-old
+    languages: [generic]
+    severity: WARNING
+    message: Old TLS versions enabled in configuration; allow TLS 1.2+ only.
+    pattern-regex: TLSv1\.0|TLSv1\.1|SSLv3
