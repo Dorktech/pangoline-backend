@@ -692,7 +692,7 @@ function scrSecurity() {
   var ghWsOpts = '<option value="">No workspace</option>' + D.workspaces.map(function (w) {
     return '<option value="' + esc(w.id) + '"' + (S.secGhWs === w.id ? ' selected' : '') + '>'
       + esc(w.name) + '</option>'; }).join('');
-  h += '<div class="panel"><h2>Test a URL <span class="right">165 checks + 10 URL engines</span></h2>'
+  h += '<div class="panel"><h2>Test a URL <span class="right">193 checks + 10 URL engines</span></h2>'
     + '<div class="formgrid">'
     + '<div class="field" style="margin:0"><label for="secUrl">URL</label>'
     + '<input id="secUrl" type="url" placeholder="https://your-app.example.com" value="' + esc(S.secUrl) + '"></div>'

@@ -15,7 +15,11 @@
  *    per-parameter injection classes (dalfox-style XSS context
  *    checks, original payloads), auth/session, IDOR/BOLA with up
  *    to two supplied test accounts, business-logic, GraphQL/JWT/
- *    CORS/cache, transport and abuse-limit probes, plus
+ *    CORS/cache, transport, advanced probes (2FA/OAuth/SAML
+ *    discovery and bypass shapes, HTTP smuggling/cache-deception
+ *    indicators, OSINT/cloud exposure, stored/DOM XSS, GraphQL
+ *    field authorisation, business race/idempotency/step-skip)
+ *    and abuse-limit probes, plus
  *    ffuf-style content discovery (small original wordlist),
  *    Nuclei-template-class exposure/misconfig checks (original
  *    checks, not Nuclei templates) and httpx-style tech
@@ -60,6 +64,7 @@ const http = require('node:http');
 const https = require('node:https');
 const dns = require('node:dns');
 const net = require('node:net');
+const tls = require('node:tls');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -421,7 +426,97 @@ function makeProber({ allowLocal, lookup, timeoutMs, maxRequests, maxResponseByt
     });
   }
 
-  return { probe, wsUpgrade, get requestsMade() { return requestsMade; } };
+  /**
+   * One raw HTTP request with caller-supplied header lines, pinned
+   * to a validated address like probe(). Exists for ambiguous-
+   * framing (request-smuggling indicator) probes that the normal
+   * HTTP client would normalise away. The caller supplies header
+   * lines only; request line, Host and Connection are built here,
+   * the socket is closed after one response, and nothing is ever
+   * pipelined or left for a following request to inherit.
+   */
+  async function rawProbe(url, { method = 'POST', path: rawPath = '/', headerLines = [], body = '' } = {}) {
+    if (requestsMade >= maxRequests) {
+      return { skipped: true, status: 0, headers: {}, text: '', error: 'request cap reached' };
+    }
+    let validated;
+    try {
+      validated = await resolve(url);
+    } catch (e) {
+      return { blocked: true, status: 0, headers: {}, text: '', error: e.message };
+    }
+    requestsMade += 1;
+    if (pacingMs) await sleep(pacingMs);
+    const target = validated.addresses[0];
+    const isHttps = url.protocol === 'https:';
+    const port = url.port ? Number(url.port) : (isHttps ? 443 : 80);
+    const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
+    const requestText = [
+      `${method} ${rawPath} HTTP/1.1`,
+      `Host: ${hostHeader}`,
+      'User-Agent: Pangoline-Security-Test/1.0 (authorised deterministic test)',
+      ...headerLines,
+      'Connection: close',
+      '',
+      body,
+    ].join('\r\n');
+    return new Promise((resolvePromise) => {
+      let settled = false;
+      const chunks = [];
+      let size = 0;
+      const settle = (result) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(result);
+      };
+      const finish = () => {
+        const text = Buffer.concat(chunks).toString('latin1');
+        const statusMatch = text.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/);
+        const headers = {};
+        const headEnd = text.indexOf('\r\n\r\n');
+        if (headEnd > 0) {
+          for (const line of text.slice(0, headEnd).split('\r\n').slice(1)) {
+            const colon = line.indexOf(':');
+            if (colon > 0) {
+              headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+            }
+          }
+        }
+        settle({
+          status: statusMatch ? Number(statusMatch[1]) : 0,
+          headers,
+          text: headEnd >= 0 ? text.slice(headEnd + 4, headEnd + 4 + maxResponseBytes) : '',
+          ...(statusMatch ? {} : { error: 'no HTTP response to raw probe' }),
+        });
+      };
+      const socket = isHttps
+        ? tls.connect({
+          host: target.address, family: target.family, port,
+          servername: net.isIP(url.hostname.replace(/^\[|\]$/g, '')) ? undefined : url.hostname,
+          rejectUnauthorized: true, timeout: timeoutMs,
+        })
+        : net.connect({ host: target.address, family: target.family, port, timeout: timeoutMs });
+      socket.on(isHttps ? 'secureConnect' : 'connect', () => {
+        socket.write(requestText, 'latin1');
+      });
+      socket.on('data', (chunk) => {
+        size += chunk.length;
+        if (size <= maxResponseBytes + 8192) chunks.push(chunk);
+        if (size > maxResponseBytes + 8192) socket.destroy();
+      });
+      socket.on('timeout', () => { socket.destroy(); finish(); });
+      socket.on('error', (e) => {
+        if (chunks.length) finish();
+        else settle({
+          status: 0, headers: {}, text: '',
+          error: String((e && e.code) || 'raw request failed').slice(0, 60),
+        });
+      });
+      socket.on('close', finish);
+    });
+  }
+
+  return { probe, wsUpgrade, rawProbe, get requestsMade() { return requestsMade; } };
 }
 
 /** Run tasks with bounded concurrency (2), preserving order. */
@@ -448,7 +543,7 @@ const SENSITIVE_PATHS = [
   '.DS_Store', 'phpinfo.php', 'server-status', 'actuator/env',
   'actuator/heapdump', 'package.json', 'composer.lock', '.npmrc',
   'web.config', 'appsettings.json', 'credentials.json',
-  'service-account.json', '.well-known/openid-configuration',
+  'service-account.json', '.env.production',
   'api-docs', 'swagger-ui.html',
 ]; // 28 exposed-path probes
 
@@ -476,7 +571,7 @@ const header = (res, name) => {
 async function runUrlSecurityTest({
   url: rawUrl, profile = PROFILE, allowLocal = false,
   lookup = defaultLookup, onResult = null, onPhase = null,
-  testAccounts = [], env = process.env, engineOptions = {},
+  testAccounts = [], env = process.env, engineOptions = {}, dnsResolvers = null,
   deadlineMs = LIMITS.deepDeadlineMs,
   timeoutMs = LIMITS.timeoutMs, maxRequests = null,
 } = {}) {
@@ -778,7 +873,8 @@ async function runUrlSecurityTest({
     try {
       await runDeepProbes({
         prober, finalUrl, at, base, emit, onPhase, testAccounts, env,
-        concurrency, notFound, notFoundHash, allowLocal, engineOptions: normalizeEngineOptions(engineOptions),
+        concurrency, notFound, notFoundHash, allowLocal, dnsResolvers,
+        engineOptions: normalizeEngineOptions(engineOptions),
         deadline: Date.now() + deadlineMs,
       });
     } finally {
@@ -1012,7 +1108,7 @@ async function runFullClassProbes({ prober, finalUrl, at, base, emit }) {
 // operator-configured/auto-detected (see runExternalEngines).
 const DEEP_PHASES = [
   'discovery', 'backdoor-entry', 'injection', 'auth-session', 'access-control',
-  'business-logic', 'api-graphql-jwt', 'transport-cache', 'abuse-limits',
+  'business-logic', 'api-graphql-jwt', 'transport-cache', 'advanced', 'abuse-limits',
 ];
 // [phase, id, category, title, severity, remediation]
 const DEEP_CHECKS = [
@@ -1068,7 +1164,7 @@ const DEEP_CHECKS = [
   ['auth-session', 'deep:session-fixation', 'auth-session', 'Session fixation (cookie rotates on login)', 'high', 'Rotate the session identifier on login.'],
   ['auth-session', 'deep:cookie-scope', 'auth-session', 'Cookie scope/path', 'medium', 'Avoid Domain-scoped cookies; keep Path as narrow as practical.'],
   ['auth-session', 'deep:login-surface-headers', 'auth-session', 'Login page cache/header posture', 'low', 'Send Cache-Control: no-store on login pages.'],
-  ['access-control', 'deep:idor-bola', 'access-control', 'IDOR/BOLA across two test accounts', 'high', 'Check object ownership on every object request server-side.'],
+  ['access-control', 'deep:idor-bola', 'access-control', 'IDOR/BOLA across two test accounts', 'high', 'Check object ownership on every object request and mutation server-side, including nested subresources (e.g. comment under article); parent-route check alone is an IDOR hole.'],
   ['access-control', 'deep:unauthenticated-object', 'access-control', 'Object URLs require authentication', 'high', 'Require authentication and ownership checks on object endpoints.'],
   ['business-logic', 'deep:commerce-surface', 'business-logic', 'Cart/checkout/product surface located', 'info', 'Review commerce endpoints for server-side price/quantity validation.'],
   ['business-logic', 'deep:negative-quantity', 'business-logic', 'Negative/zero quantity rejected (cart-level only)', 'high', 'Validate quantity > 0 server-side on every cart mutation.'],
@@ -1108,7 +1204,35 @@ const DEEP_CHECKS = [
   ['discovery', 'deep:image-anomaly', 'discovery', 'Image files carry no appended payload (stego/polyglot)', 'medium', 'Strip trailing data from published images and re-encode originals.'],
   ['discovery', 'deep:subdomain-takeover', 'discovery', 'Dangling CNAME subdomain takeover', 'high', 'Remove the dangling DNS record or claim the service; never leave records pointing at unmanaged services.'],
   ['auth-session', 'deep:csrf-enforcement', 'auth-session', 'CSRF token is enforced server-side', 'high', 'Reject state-changing requests whose CSRF token is missing or invalid.'],
+  ['access-control', 'deep:rls-id-enumeration', 'access-control', 'Missing row-level security: sequential user/object ID enumeration', 'critical', 'Enable DB row-level security / scope every query by owner+tenant server-side; sequential ids must return 403/404 for other users, never their records.'],
   ['access-control', 'deep:websocket-origin', 'access-control', 'WebSocket rejects foreign Origin (CSWSH)', 'high', 'Validate the Origin header on WebSocket handshakes and require authentication before upgrading.'],
+  ['advanced', 'deep:auth-2fa-surface', 'auth-federation', '2FA surface present where login exists (missing-2FA)', 'high', 'Offer and enforce TOTP/WebAuthn second factor, at least for admin/sensitive accounts.'],
+  ['advanced', 'deep:auth-2fa-verify-bypass', 'auth-federation', '2FA verify rejects invalid/empty/common codes and throttles', 'critical', 'Reject invalid codes server-side, throttle/lock after few attempts, never accept empty/common codes.'],
+  ['advanced', 'deep:oauth-discovery', 'auth-federation', 'OAuth/OIDC discovery advertises no weak grants, PKCE S256 present', 'high', 'Disable implicit and password grants; advertise and require PKCE S256.'],
+  ['advanced', 'deep:oauth-redirect-uri', 'auth-federation', 'OAuth redirect_uri strictly allow-listed', 'critical', 'Exact-match redirect URIs against the registered list; never reflect attacker hosts.'],
+  ['advanced', 'deep:oauth-state-pkce', 'auth-federation', 'OAuth state and PKCE enforced', 'high', 'Require state and PKCE (S256) on every authorize request.'],
+  ['advanced', 'deep:saml-metadata', 'auth-federation', 'SAML metadata requires signed assertions', 'high', 'Set WantAssertionsSigned=true, publish signing certificate, use https ACS.'],
+  ['advanced', 'deep:saml-acs-unsigned', 'auth-federation', 'SAML ACS rejects unsigned assertions', 'critical', 'Verify assertion signatures against the IdP certificate; reject unsigned assertions.'],
+  ['advanced', 'deep:login-enumeration', 'auth-federation', 'Login does not enumerate accounts', 'medium', 'Return one generic failure for unknown user and wrong password alike.'],
+  ['advanced', 'deep:http-smuggling-indicators', 'smuggling-cache', 'Ambiguous HTTP framing rejected (smuggling indicator)', 'high', 'Reject CL+TE, duplicate Content-Length and obfuscated Transfer-Encoding at every proxy hop; normalise framing.'],
+  ['advanced', 'deep:cache-deception', 'smuggling-cache', 'Cache deception: private pages not cacheable via static suffix', 'high', 'Cache by content type/route, send no-store on private responses, 404 unknown suffixes.'],
+  ['advanced', 'deep:cache-poisoning-unkeyed', 'smuggling-cache', 'Unkeyed headers not reflected into cacheable responses', 'high', 'Ignore client forwarded-host headers or include them in the cache key; do not reflect them.'],
+  ['advanced', 'deep:header-override-access', 'smuggling-cache', 'Override/IP headers do not grant admin access', 'critical', 'Strip X-Original-URL/X-Rewrite-URL/X-Forwarded-For from clients; trust them only from your proxy.'],
+  ['advanced', 'deep:http-parameter-pollution', 'smuggling-cache', 'Duplicate parameters cannot override validated values', 'high', 'Reject duplicate parameters or validate the exact value the business logic uses.'],
+  ['advanced', 'deep:cloud-storage-exposure', 'osint-cloud', 'No cloud-storage bucket references exposed', 'medium', 'Keep buckets private, use signed URLs, verify listing/ACL on every referenced bucket.'],
+  ['advanced', 'deep:cloud-metadata-exposure', 'osint-cloud', 'Cloud instance metadata not served through web origin', 'critical', 'Block metadata paths at the proxy; require IMDSv2; never proxy metadata.'],
+  ['advanced', 'deep:osint-people-exposure', 'osint-cloud', 'Staff e-mails/phones not harvestable from pages', 'low', 'Publish role contacts or a contact form instead of staff directories.'],
+  ['advanced', 'deep:dns-email-auth', 'osint-cloud', 'SPF and DMARC prevent domain spoofing', 'medium', 'Publish SPF ending -all/~all and DMARC p=quarantine/reject.'],
+  ['advanced', 'deep:xss-stored', 'xss-advanced', 'Stored XSS marker not served unescaped', 'high', 'Context-encode stored user content on every page that renders it; sanitise rich text.'],
+  ['advanced', 'deep:xss-dom-sink', 'xss-advanced', 'DOM XSS source-to-sink shapes absent', 'high', 'Use textContent for URL/referrer data; never write it as HTML or eval it.'],
+  ['advanced', 'deep:xss-postmessage', 'xss-advanced', 'postMessage listeners check origin', 'high', 'Validate event.origin against an allow-list before handling message data.'],
+  ['advanced', 'deep:graphql-field-authz', 'graphql-advanced', 'GraphQL sensitive fields require authentication', 'critical', 'Authorise every resolver; sensitive fields must reject unauthenticated callers.'],
+  ['advanced', 'deep:graphql-get-mutation', 'graphql-advanced', 'GraphQL mutations not executable over GET', 'high', 'Accept mutations over POST only, with CSRF protection.'],
+  ['advanced', 'deep:graphql-error-disclosure', 'graphql-advanced', 'GraphQL errors disclose no internals', 'medium', 'Return generic GraphQL errors; log stack/SQL details server-side only.'],
+  ['advanced', 'deep:race-coupon-double-apply', 'business-race', 'Coupon cannot double-apply under parallelism', 'high', 'Redeem coupons atomically (single-use claim in one transaction).'],
+  ['advanced', 'deep:business-idempotency', 'business-race', 'Idempotency-Key replay creates no duplicate', 'medium', 'Store idempotency keys and return the original result on replay.'],
+  ['advanced', 'deep:business-step-skip', 'business-race', 'Checkout success state not reachable by step-skip', 'high', 'Gate success/confirmation states on a completed, paid order server-side.'],
+  ['advanced', 'deep:business-amount-boundary', 'business-race', 'Quantity/amount boundary values rejected', 'high', 'Validate integer quantity within bounds and non-negative amounts server-side.'],
 ].map(([phase, id, category, title, severity, fix]) => Object.freeze({
   phase, id, category, title, severity, fix,
 }));
@@ -1364,6 +1488,7 @@ async function runDeepProbes(ctx) {
     'business-logic': () => deepBusinessLogic(ctx),
     'api-graphql-jwt': () => deepApiGraphqlJwt(ctx),
     'transport-cache': () => deepTransport(ctx),
+    advanced: () => deepAdvanced(ctx),
     'abuse-limits': () => deepAbuse(ctx),
   };
   for (const phase of DEEP_PHASES) {
@@ -2381,6 +2506,7 @@ async function deepAccessControl(ctx) {
   if (!objects.length) {
     deep('deep:idor-bola', 'inconclusive', 'no object URLs with numeric/uuid ids discovered');
     deep('deep:unauthenticated-object', 'inconclusive', 'no object URLs discovered');
+    deep('deep:rls-id-enumeration', 'inconclusive', 'no object URLs with numeric ids to enumerate');
     return;
   }
   const lines = [];
@@ -2422,6 +2548,37 @@ async function deepAccessControl(ctx) {
   deep('deep:unauthenticated-object',
     unauthFinding ? 'finding' : unauthBlocked ? 'blocked' : 'inconclusive',
     unauthLines.join(' | '));
+  // RLS / ID enumeration: walk neighbouring sequential ids as the
+  // second account (and unauthenticated). Distinct 200 records for
+  // ids the caller does not own = missing row-level security.
+  {
+    const numeric = objects.find((u) => /\/(\d+)(\/?)$/.test(u.pathname) || /^\d+$/.test(u.searchParams.get('id') || ''));
+    if (!numeric) {
+      deep('deep:rls-id-enumeration', 'inconclusive', 'object URLs found but none with a sequential numeric id');
+    } else {
+      const base = Number((numeric.pathname.match(/\/(\d+)\/?$/) || [])[1] || numeric.searchParams.get('id'));
+      const seen = new Set(); const exposed = []; let refused = 0;
+      const headers = b && b.ok ? sessionHeaders(b) : {};
+      for (const id of [base-2, base-1, base+1, base+2, base+3].filter((n)=>n>0)) {
+        const u = new URL(numeric.toString());
+        if (/\/\d+\/?$/.test(u.pathname)) u.pathname = u.pathname.replace(/\/\d+(\/?)$/, `/${id}$1`);
+        else u.searchParams.set('id', String(id));
+        const res = await prober.probe(u, { headers });
+        if (res.status === 200 && !isSoft404(res, ctx)) {
+          const h = bodyHash(res);
+          if (!seen.has(h)) { seen.add(h); exposed.push(id); }
+        } else if ([401,403,404].includes(res.status)) refused += 1;
+      }
+      // One neighbouring public record can be normal (catalogue);
+      // 2+ distinct neighbouring records to a non-owner/anon caller
+      // is the missing-RLS shape, esp. on user/account/order paths.
+      const sensitive = /(user|account|profile|order|invoice|payment|customer|patient|record)/i.test(numeric.pathname);
+      const finding = exposed.length >= 2 || (sensitive && exposed.length >= 1 && !(b && b.ok));
+      deep('deep:rls-id-enumeration', finding ? 'finding' : refused ? 'blocked' : 'inconclusive',
+        `enumerated neighbouring ids around ${base} on ${numeric.pathname} as ${b && b.ok ? b.label : 'unauthenticated'}: distinct 200 records at ids [${exposed.join(',')}], refused ${refused}`
+        + (finding ? ' — VULNERABILITY: other users/records reachable by sequential id (missing row-level security)' : ''));
+    }
+  }
 }
 
 async function deepBusinessLogic(ctx) {
@@ -2527,6 +2684,7 @@ async function deepApiGraphqlJwt(ctx) {
     });
     if (res.status && res.status !== 404 && !isSoft404(res, ctx)) {
       gqlUrl = at(p);
+      surface.graphqlUrl = gqlUrl;
       break;
     }
   }
@@ -2715,6 +2873,932 @@ async function deepTransport(ctx) {
     });
     deep('deep:cookie-prefixes', bad.length ? 'finding' : 'blocked',
       `${prefixed.length} prefixed cookie(s), ${bad.length} violating prefix rules (names: ${prefixed.map((c) => String(c).split('=')[0]).join(', ')})`);
+  }
+}
+
+// ---------- Advanced: federation, smuggling/cache, OSINT/cloud,
+// stored/DOM XSS, GraphQL authorisation, business race ----------
+// Deterministic probes only. Every check states its surface: when
+// the surface (OAuth/SAML/2FA/GraphQL/cart/comment form/test
+// account/DNS name) is absent the row is inconclusive with the
+// reason, never a pass. Evidence is paths, statuses, counts and
+// marker names only — e-mail addresses, tokens, codes and bodies
+// are never stored. Smuggling/cache rows are indicators (a single
+// authorised origin cannot prove front/back-end desync or a shared
+// cache serving another user), and say so in their evidence.
+
+/** DOM-XSS source->sink shapes in script text (pattern names only). */
+function scanDomXss(text) {
+  const src = String(text || '');
+  const dom = [];
+  const sink = /(innerHTML|outerHTML|document\.write|insertAdjacentHTML|eval\s*\(|setTimeout\s*\(\s*['"])/;
+  const source = /(location\.(hash|search|href)|document\.(referrer|URL|documentURI)|window\.name|URLSearchParams)/;
+  // Source and sink in the same statement/nearby window.
+  for (const stmt of src.split(/[;\n]/)) {
+    if (sink.test(stmt) && source.test(stmt)) { dom.push('URL/referrer source written to an HTML/eval sink'); break; }
+  }
+  if (!dom.length) {
+    const sinkAt = src.search(sink);
+    const sourceAt = src.search(source);
+    if (sinkAt >= 0 && sourceAt >= 0 && Math.abs(sinkAt - sourceAt) < 300) {
+      dom.push('URL/referrer source near an HTML/eval sink (same script block)');
+    }
+  }
+  let postMessage = false;
+  const listener = /addEventListener\s*\(\s*['"]message['"]|onmessage\s*=/g;
+  let m;
+  while ((m = listener.exec(src))) {
+    const segment = src.slice(m.index, m.index + 500);
+    const originChecked = /\.origin\s*(===|!==|==|!=)|\.origin\.endsWith|allowedOrigins|trustedOrigin/.test(segment);
+    if (!originChecked && (sink.test(segment) || /\.data\b/.test(segment))) {
+      postMessage = true;
+      break;
+    }
+  }
+  return { dom, postMessage };
+}
+
+/**
+ * SPF/DMARC posture from TXT record sets (arrays of strings, as
+ * dns.resolveTxt returns chunk arrays already joined by caller).
+ * Returns {status, issues, evidence}.
+ */
+function assessEmailAuth(spfRecords, dmarcRecords) {
+  const spf = (spfRecords || []).filter((r) => /^v=spf1\b/i.test(String(r).trim()));
+  const dmarc = (dmarcRecords || []).filter((r) => /^v=DMARC1\b/i.test(String(r).trim()));
+  const issues = [];
+  if (!spf.length) issues.push('no SPF record');
+  else if (/(^|\s)\+all\b/.test(spf[0])) issues.push('SPF +all (any sender authorised)');
+  else if (/(^|\s)\?all\b/.test(spf[0])) issues.push('SPF ?all (neutral, no protection)');
+  else if (!/(^|\s)[~-]all\b/.test(spf[0])) issues.push('SPF without -all/~all');
+  if (!dmarc.length) issues.push('no DMARC record');
+  else {
+    const policy = (dmarc[0].match(/\bp\s*=\s*(none|quarantine|reject)\b/i) || [])[1];
+    if (!policy || /^none$/i.test(policy)) issues.push('DMARC p=none (monitor only)');
+  }
+  return {
+    status: issues.length ? 'finding' : 'blocked',
+    issues,
+    evidence: `SPF ${spf.length ? 'present' : 'absent'}, DMARC ${dmarc.length ? 'present' : 'absent'}`
+      + (issues.length ? `; issues: ${issues.join(', ')}` : '; SPF ends -all/~all and DMARC enforces quarantine/reject'),
+  };
+}
+
+async function deepAdvanced(ctx) {
+  const { prober, deep, surface, at, finalUrl } = ctx;
+  const pagesText = [...surface.pages.values()].map(({ res }) => res.text || '').join('\n');
+  const scriptsText = surface.scripts.filter(({ res }) => res.status === 200)
+    .map(({ res }) => res.text || '').join('\n');
+  const allText = `${pagesText}\n${scriptsText}`;
+  const session = surface.sessions.find((s) => s.ok);
+  const rejectedStatus = (s) => [400, 401, 403, 404, 405, 422, 429].includes(s);
+
+  // ---- 2FA surface (missing-2FA) ----
+  {
+    const marker = /(two[- ]factor|2fa|totp|authenticator app|one[- ]time (code|password)|otp|webauthn|passkey|security key)/i;
+    const inCrawl = marker.test(allText)
+      || surface.forms.some((f) => f.inputs.some((i) => /otp|totp|2fa|one[- ]?time/i.test(i.name)));
+    const lines = [];
+    let pageFound = null;
+    for (const p of ['/2fa', '/mfa', '/otp', '/verify-otp', '/auth/2fa', '/account/security']) {
+      const res = await prober.probe(at(p));
+      lines.push(`GET ${p} -> ${res.status || res.error || 0}`);
+      if (res.status === 200 && !isSoft404(res, ctx)
+        && (marker.test(res.text || '') || /name=["'][^"']*(otp|code|totp)/i.test(res.text || ''))) {
+        pageFound = p;
+        break;
+      }
+    }
+    const hasLogin = Boolean(surface.loginForm || surface.loginPage);
+    deep('deep:auth-2fa-surface',
+      inCrawl || pageFound ? 'blocked' : hasLogin ? 'finding' : 'inconclusive',
+      inCrawl || pageFound
+        ? `2FA surface present (${pageFound ? `page ${pageFound}` : 'marker in crawled pages/scripts/forms'}); ${lines.join('; ')}`
+        : hasLogin
+          ? `VULNERABILITY: login surface exists but no 2FA/TOTP/WebAuthn surface was discovered in crawl, forms or conventional paths; ${lines.join('; ')} (a post-password step not linked anywhere cannot be ruled out — verify manually)`
+          : `no login surface discovered, so missing-2FA cannot be judged; ${lines.join('; ')}`);
+  }
+
+  // ---- 2FA verify bypass / throttling ----
+  {
+    const formAction = surface.forms
+      .find((f) => /(2fa|otp|totp|mfa)/i.test(f.action.pathname));
+    const candidates = [...new Set([
+      ...(formAction ? [formAction.action.pathname] : []),
+      '/api/2fa/verify', '/api/auth/2fa/verify', '/2fa/verify', '/auth/otp/verify', '/api/otp/verify',
+    ])];
+    const codes = ['000000', '123456', '', '000001', '111111', '999999', '123123', '654321'];
+    let verdict = null;
+    const lines = [];
+    for (const path of candidates) {
+      let answered = false;
+      let throttled = false;
+      let accepted = false;
+      let sessionRequired = false;
+      let attempts = 0;
+      for (const code of codes) {
+        const res = await prober.probe(at(path), {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            code, otp: code, token: code, username: 'pangoline-probe-nonexistent',
+          }),
+        });
+        if (res.status === 404 || isSoft404(res, ctx)) break;
+        answered = true;
+        attempts += 1;
+        if (res.status === 429
+          || /(too many|rate limit|locked|try again later)/i.test(res.text || '')) {
+          throttled = true;
+          break;
+        }
+        if ([401, 403].includes(res.status)
+          && /(login|session|unauthori[sz]ed|authentication required)/i.test(res.text || '')
+          && !/(invalid|incorrect|wrong).*(code|otp|token)/i.test(res.text || '')) {
+          sessionRequired = true;
+          break;
+        }
+        const okMarker = /(verified|success|authenticated|"ok"\s*:\s*true)/i.test(res.text || '');
+        const sessionCookie = setCookiesOf(res).some((c) => /(sess|auth|token)/i.test(String(c).split('=')[0]));
+        if (res.status >= 200 && res.status < 300 && (okMarker || sessionCookie)) {
+          accepted = true;
+          break;
+        }
+      }
+      lines.push(`POST ${path} x${attempts} invalid/empty/common codes`);
+      if (!answered) continue;
+      if (accepted) {
+        verdict = ['finding',
+          `VULNERABILITY: ${path} accepted an invalid/empty/common 2FA code (success marker or session cookie issued; code value not stored)`];
+      } else if (sessionRequired) {
+        verdict = ['inconclusive',
+          `${path} requires an authenticated session before code verification, so bypass/throttling could not be exercised unauthenticated`];
+      } else if (throttled) {
+        verdict = ['blocked',
+          `${path} rejected invalid codes and throttled/locked within ${attempts} attempt(s)`];
+      } else {
+        verdict = ['finding',
+          `VULNERABILITY: ${path} rejected ${attempts} invalid/empty/common codes with no throttling/lockout observed (online guessing surface)`];
+      }
+      break;
+    }
+    deep('deep:auth-2fa-verify-bypass',
+      verdict ? verdict[0] : 'inconclusive',
+      verdict ? `${verdict[1]}; ${lines.join('; ')}`
+        : `no 2FA verify endpoint answered (tried ${candidates.join(', ')})`);
+  }
+
+  // ---- OAuth / OIDC discovery + redirect + state/PKCE ----
+  let oauthAuthorizePath = null;
+  let oauthDiscovered = false;
+  {
+    const res = await prober.probe(at('/.well-known/openid-configuration'));
+    let doc = null;
+    if (res.status === 200 && !isSoft404(res, ctx)) {
+      try { doc = JSON.parse(res.text || ''); } catch { doc = null; }
+    }
+    const linkAuthorize = [...surface.pages.keys()]
+      .map((u) => new URL(u)).find((u) => /(oauth|authorize)/i.test(u.pathname));
+    if (doc && (doc.issuer || doc.authorization_endpoint)) {
+      oauthDiscovered = true;
+      try {
+        const ep = new URL(doc.authorization_endpoint, finalUrl);
+        if (ep.origin === finalUrl.origin) oauthAuthorizePath = ep.pathname;
+      } catch { /* keep null */ }
+      const grants = Array.isArray(doc.grant_types_supported) ? doc.grant_types_supported : [];
+      const responses = Array.isArray(doc.response_types_supported) ? doc.response_types_supported : [];
+      const pkce = Array.isArray(doc.code_challenge_methods_supported)
+        ? doc.code_challenge_methods_supported : [];
+      const issues = [];
+      if (grants.includes('implicit') || responses.some((r) => /\btoken\b/.test(r))) {
+        issues.push('implicit/token response type advertised');
+      }
+      if (grants.includes('password')) issues.push('resource-owner password grant advertised');
+      if (!pkce.includes('S256')) issues.push('PKCE S256 not advertised');
+      const endpointFields = ['authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'jwks_uri'];
+      if (finalUrl.protocol === 'https:'
+        && endpointFields.some((f) => typeof doc[f] === 'string' && doc[f].startsWith('http://'))) {
+        issues.push('http:// endpoint advertised from an https issuer');
+      }
+      deep('deep:oauth-discovery', issues.length ? 'finding' : 'blocked',
+        `GET /.well-known/openid-configuration -> ${res.status}; grants [${grants.join(',') || 'unlisted'}], `
+        + `response types [${responses.join(',') || 'unlisted'}], PKCE [${pkce.join(',') || 'none'}]`
+        + (issues.length ? `; VULNERABILITY: ${issues.join('; ')}` : '; no weak grant/PKCE issue advertised'));
+    } else if (linkAuthorize) {
+      oauthDiscovered = true;
+      oauthAuthorizePath = linkAuthorize.pathname;
+      deep('deep:oauth-discovery', 'inconclusive',
+        `no OIDC discovery document (GET /.well-known/openid-configuration -> ${res.status || res.error || 0}) `
+        + `but an authorize-shaped link ${linkAuthorize.pathname} was crawled; grant/PKCE posture judged by the authorize probes`);
+    } else {
+      deep('deep:oauth-discovery', 'inconclusive',
+        `no OIDC discovery document or authorize link discovered (GET /.well-known/openid-configuration -> ${res.status || res.error || 0}); OAuth posture not applicable`);
+    }
+  }
+  {
+    if (!oauthDiscovered) {
+      deep('deep:oauth-redirect-uri', 'inconclusive', 'no OAuth surface discovered');
+      deep('deep:oauth-state-pkce', 'inconclusive', 'no OAuth surface discovered');
+    } else {
+      const authorizePath = oauthAuthorizePath || '/oauth/authorize';
+      const evil = 'https://pgl-evil.example/callback';
+      const redirectProbe = new URL(at(authorizePath).toString());
+      redirectProbe.searchParams.set('client_id', 'pangoline-probe-client');
+      redirectProbe.searchParams.set('redirect_uri', evil);
+      redirectProbe.searchParams.set('response_type', 'code');
+      redirectProbe.searchParams.set('state', 'pangoline-probe-state');
+      const rRes = await prober.probe(redirectProbe);
+      const rLoc = header(rRes, 'location');
+      const unknownClient = /(unknown|invalid|unrecognised|unrecognized).*(client|application)/i
+        .test(rRes.text || '');
+      deep('deep:oauth-redirect-uri',
+        rLoc.startsWith(evil) ? 'finding'
+          : unknownClient ? 'inconclusive'
+            : rejectedStatus(rRes.status) || rRes.status === 200 ? 'blocked' : 'inconclusive',
+        `GET ${authorizePath} with redirect_uri to an attacker host -> ${rRes.status || rRes.error || 0}; `
+        + (rLoc.startsWith(evil)
+          ? 'VULNERABILITY: Location redirects to the attacker-supplied redirect_uri (authorization code/token leak shape)'
+          : unknownClient
+            ? 'probe client_id was rejected as unknown, so redirect_uri validation could not be isolated — retest with a registered client'
+            : 'no redirect to the attacker-supplied redirect_uri'));
+      // State/PKCE: registered-shape (same-origin) callback, no
+      // state and no code_challenge.
+      const stateProbe = new URL(at(authorizePath).toString());
+      stateProbe.searchParams.set('client_id', 'pangoline-probe-client');
+      stateProbe.searchParams.set('redirect_uri', `${finalUrl.origin}/oauth/callback`);
+      stateProbe.searchParams.set('response_type', 'code');
+      const sRes = await prober.probe(stateProbe);
+      const sLoc = header(sRes, 'location');
+      const stateRejected = /(state|code_challenge|pkce)/i.test(sRes.text || '')
+        && rejectedStatus(sRes.status);
+      const accepted = ([301, 302, 303, 307, 308].includes(sRes.status) && /code=/.test(sLoc))
+        || (sRes.status === 200 && /(consent|authori[sz]e|allow access)/i.test(sRes.text || ''));
+      const linkMissing = [...surface.pages.keys()].map((u) => new URL(u))
+        .filter((u) => /(oauth|authorize)/i.test(u.pathname)
+          && u.searchParams.has('client_id')
+          && (!u.searchParams.has('state') || !u.searchParams.has('code_challenge')));
+      deep('deep:oauth-state-pkce',
+        accepted || linkMissing.length ? 'finding'
+          : stateRejected ? 'blocked'
+            : unknownClient ? 'inconclusive' : 'inconclusive',
+        `GET ${authorizePath} without state/code_challenge -> ${sRes.status || sRes.error || 0}; `
+        + (accepted
+          ? 'VULNERABILITY: authorize flow proceeded without state and PKCE (login CSRF / code interception shape)'
+          : linkMissing.length
+            ? `VULNERABILITY: crawled authorize link(s) ${linkMissing.map((u) => u.pathname).join(', ')} omit state and/or code_challenge`
+            : stateRejected
+              ? 'authorize request without state/PKCE was rejected naming state/code_challenge'
+              : 'authorize response did not isolate state/PKCE enforcement (unknown probe client or login wall)'));
+    }
+  }
+
+  // ---- SAML metadata + unsigned assertion to ACS ----
+  let samlAcsPath = null;
+  {
+    let metadata = null;
+    let metadataPath = null;
+    const lines = [];
+    for (const p of ['/saml/metadata', '/saml2/metadata', '/auth/saml/metadata', '/.well-known/saml/metadata']) {
+      const res = await prober.probe(at(p));
+      lines.push(`GET ${p} -> ${res.status || res.error || 0}`);
+      if (res.status === 200 && !isSoft404(res, ctx)
+        && /(EntityDescriptor|IDPSSODescriptor|SPSSODescriptor)/i.test(res.text || '')) {
+        metadata = res.text || '';
+        metadataPath = p;
+        break;
+      }
+    }
+    const samlLink = /(saml|sso)/i.test(allText)
+      || [...surface.pages.keys()].some((u) => /saml/i.test(pathOf(u)));
+    if (!metadata) {
+      deep('deep:saml-metadata', 'inconclusive',
+        `no SAML metadata document discovered; ${lines.join('; ')}${samlLink ? '; SAML/SSO marker in crawl, verify manually' : ''}`);
+    } else {
+      const issues = [];
+      if (/WantAssertionsSigned\s*=\s*["']false["']/i.test(metadata)) {
+        issues.push('WantAssertionsSigned=false');
+      }
+      if (/AuthnRequestsSigned\s*=\s*["']false["']/i.test(metadata)) {
+        issues.push('AuthnRequestsSigned=false');
+      }
+      const acs = metadata.match(/AssertionConsumerService[^>]*Location\s*=\s*["']([^"']+)["']/i);
+      if (acs) {
+        try {
+          const acsUrl = new URL(acs[1], finalUrl);
+          if (acsUrl.origin === finalUrl.origin) samlAcsPath = acsUrl.pathname;
+          if (acsUrl.protocol === 'http:' && finalUrl.protocol === 'https:') {
+            issues.push('ACS Location is http:// from an https service');
+          }
+        } catch { /* unparseable ACS location */ }
+      }
+      if (!/X509Certificate/i.test(metadata)) issues.push('no signing X509Certificate in metadata');
+      deep('deep:saml-metadata', issues.length ? 'finding' : 'blocked',
+        `GET ${metadataPath} -> 200 SAML metadata; `
+        + (issues.length ? `VULNERABILITY: ${issues.join('; ')}` : 'signed assertions required and signing certificate present'));
+    }
+    const acsCandidates = [...new Set([
+      ...(samlAcsPath ? [samlAcsPath] : []),
+      '/saml/acs', '/saml2/acs', '/auth/saml/callback', '/sso/saml/acs',
+    ])];
+    // Unsigned, clearly-fake assertion: no signature element at all.
+    const fakeAssertion = Buffer.from(
+      '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol">'
+      + '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">'
+      + '<saml:Subject><saml:NameID>pangoline-probe-nonexistent@example.invalid</saml:NameID>'
+      + '</saml:Subject></saml:Assertion></samlp:Response>').toString('base64');
+    let acsVerdict = null;
+    const acsLines = [];
+    for (const p of acsCandidates) {
+      const res = await prober.probe(at(p), {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ SAMLResponse: fakeAssertion, RelayState: '/' }).toString(),
+      });
+      acsLines.push(`POST ${p} unsigned assertion -> ${res.status || res.error || 0}`);
+      if (res.status === 404 || isSoft404(res, ctx)) continue;
+      const sessionCookie = setCookiesOf(res).some((c) => /(sess|auth|token)/i.test(String(c).split('=')[0]));
+      const success = /(welcome|logged in|authenticated|dashboard)/i.test(res.text || '');
+      if ((res.status >= 200 && res.status < 300 && (sessionCookie || success))
+        || ([301, 302, 303].includes(res.status) && sessionCookie)) {
+        acsVerdict = ['finding',
+          `VULNERABILITY: ACS ${p} accepted an unsigned fake SAML assertion (session cookie/success marker issued)`];
+      } else if (rejectedStatus(res.status)
+        || /(signature|invalid|rejected|failed)/i.test(res.text || '')) {
+        acsVerdict = ['blocked', `ACS ${p} rejected the unsigned fake SAML assertion`];
+      } else {
+        acsVerdict = ['inconclusive',
+          `ACS ${p} answered ${res.status} without a clear accept/reject marker for the unsigned assertion`];
+      }
+      break;
+    }
+    deep('deep:saml-acs-unsigned',
+      acsVerdict ? acsVerdict[0] : 'inconclusive',
+      acsVerdict ? `${acsVerdict[1]}; ${acsLines.join('; ')}`
+        : `no SAML ACS endpoint answered; ${acsLines.join('; ')}`);
+  }
+
+  // ---- Login account enumeration (known test user vs fake user) ----
+  {
+    const form = surface.loginForm;
+    const account = (Array.isArray(ctx.testAccounts) ? ctx.testAccounts : [])[0];
+    if (!form || !account || !account.username) {
+      deep('deep:login-enumeration', 'inconclusive',
+        !form ? 'no login form discovered'
+          : 'no test account supplied, so a known-username response cannot be compared with a fake-username response');
+    } else {
+      const userField = form.inputs.find((i) => /user|email|login|name/i.test(i.name)
+        && i.type !== 'password');
+      const passField = form.inputs.find((i) => i.type === 'password');
+      const attempt = (username) => submitForm(ctx, form, {
+        [userField ? userField.name : 'username']: username,
+        [passField ? passField.name : 'password']: 'pangoline-probe-wrong-password',
+      });
+      const known = await attempt(account.username);
+      const fake = await attempt('pangoline-enum-nonexistent-2');
+      const classify = (res) => {
+        const text = res.text || '';
+        if (/(no such user|user not found|account does not exist|unknown (user|email)|not registered)/i.test(text)) return 'unknown-account message';
+        if (/(incorrect password|wrong password|password.*(incorrect|wrong|invalid))/i.test(text)) return 'wrong-password message';
+        if (/(invalid|incorrect|failed)/i.test(text)) return 'generic failure message';
+        return 'no failure marker';
+      };
+      const knownClass = classify(known);
+      const fakeClass = classify(fake);
+      const differ = known.status !== fake.status || knownClass !== fakeClass
+        || bodyHash(known) !== bodyHash(fake);
+      const explicitDiffer = knownClass !== fakeClass
+        && [knownClass, fakeClass].some((c) => c !== 'generic failure message' && c !== 'no failure marker');
+      deep('deep:login-enumeration',
+        explicitDiffer || known.status !== fake.status ? 'finding'
+          : !differ ? 'blocked' : 'inconclusive',
+        `one wrong-password attempt each (known test username vs clearly fake username, usernames not stored): `
+        + `known -> ${known.status} (${knownClass}), fake -> ${fake.status} (${fakeClass}); `
+        + (explicitDiffer || known.status !== fake.status
+          ? 'VULNERABILITY: responses distinguish existing from non-existing accounts'
+          : !differ ? 'identical generic failure response'
+            : 'responses differ in body without an explicit enumeration marker (may be CSRF/token rotation)'));
+    }
+  }
+
+  // ---- HTTP request smuggling indicators (raw, single connection) ----
+  {
+    const path = `${finalUrl.pathname || '/'}${finalUrl.search || ''}`;
+    const variants = [
+      ['CL+TE both present', ['Content-Length: 5', 'Transfer-Encoding: chunked'], '0\r\n\r\n'],
+      ['duplicate differing Content-Length', ['Content-Length: 4', 'Content-Length: 5'], '12345'],
+      ['obfuscated Transfer-Encoding', ['Transfer-Encoding:\x0bchunked', 'Content-Length: 5'], '0\r\n\r\n'],
+    ];
+    const lines = [];
+    let accepted = [];
+    let rejected = 0;
+    let answered = 0;
+    for (const [label, headerLines, body] of variants) {
+      const res = await prober.rawProbe(finalUrl, {
+        method: 'POST', path, headerLines, body,
+      });
+      lines.push(`${label} -> ${res.status || res.error || 0}`);
+      if (!res.status) continue;
+      answered += 1;
+      if ([400, 403, 426, 431, 501, 505].includes(res.status)) rejected += 1;
+      else accepted.push(label);
+    }
+    deep('deep:http-smuggling-indicators',
+      accepted.length ? 'finding' : answered && rejected === answered ? 'blocked' : 'inconclusive',
+      `raw single-connection ambiguous-framing probes (indicator only: front/back-end desync cannot be proved from one origin, verify the proxy chain): ${lines.join('; ')}; `
+      + (accepted.length
+        ? `VULNERABILITY INDICATOR: ambiguous framing was not rejected for ${accepted.join(', ')}`
+        : answered ? 'every ambiguous-framing request was rejected (400/403/426/431/501/505)'
+          : 'no raw probe answered'));
+  }
+
+  // ---- Cache deception (static-extension suffix on private pages) ----
+  {
+    const candidates = [...new Set([
+      ...(surface.objectUrls[0] ? [surface.objectUrls[0].pathname] : []),
+      '/account', '/profile',
+    ])].filter((p) => !/\.(css|js|png|jpe?g|svg|ico)$/i.test(p)).slice(0, 3);
+    const privateMarker = /(owner|balance|private account|account holder|\"email\"\s*:|\"total\"\s*:)/i;
+    const lines = [];
+    let finding = null;
+    let exercised = 0;
+    for (const p of candidates) {
+      const original = session
+        ? await prober.probe(at(p), { headers: sessionHeaders(session) })
+        : null;
+      for (const suffix of ['.css', ';.css']) {
+        const variantPath = `${p}${suffix}`;
+        const authRes = await prober.probe(at(variantPath),
+          session ? { headers: sessionHeaders(session) } : {});
+        if (!authRes.status) continue;
+        exercised += 1;
+        const cc = header(authRes, 'cache-control');
+        const cacheable = /(public|s-maxage|max-age=[1-9])/i.test(cc)
+          || Boolean(header(authRes, 'x-cache') || header(authRes, 'age')
+            || header(authRes, 'cf-cache-status'));
+        const sameAsOriginal = original && original.status === 200
+          && authRes.status === 200 && bodyHash(authRes) === bodyHash(original);
+        const isPrivate = authRes.status === 200 && !isSoft404(authRes, ctx)
+          && (privateMarker.test(authRes.text || '') || sameAsOriginal);
+        let unauthSame = false;
+        if (isPrivate && session) {
+          const unauthRes = await prober.probe(at(variantPath));
+          unauthSame = unauthRes.status === 200
+            && bodyHash(unauthRes) === bodyHash(authRes);
+        }
+        lines.push(`GET ${variantPath}${session ? ' as test account' : ''} -> ${authRes.status}`
+          + `${cacheable ? ' cacheable' : ''}${isPrivate ? ' private-content' : ''}`
+          + `${unauthSame ? ' unauthenticated-repeat-identical' : ''}`);
+        if (isPrivate && (cacheable || unauthSame)) {
+          finding = variantPath;
+        }
+      }
+    }
+    deep('deep:cache-deception',
+      finding ? 'finding' : exercised ? 'blocked' : 'inconclusive',
+      exercised
+        ? `static-extension suffix probes on private-shaped paths (indicator: shared-cache serving cannot be proved from one client): ${lines.join('; ')}; `
+          + (finding
+            ? `VULNERABILITY INDICATOR: ${finding} served private content with cacheable headers and/or to an unauthenticated repeat`
+            : 'no suffixed private path served cacheable private content')
+        : 'no private-shaped path candidate answered');
+  }
+
+  // ---- Cache poisoning: unkeyed header reflection + cacheability ----
+  {
+    const lines = [];
+    let finding = null;
+    let reflectedUncacheable = null;
+    let exercised = 0;
+    for (const name of ['x-forwarded-host', 'x-host', 'x-forwarded-server']) {
+      const res = await prober.probe(finalUrl, { headers: { [name]: 'pgl-evil.example' } });
+      if (!res.status) continue;
+      exercised += 1;
+      const reflected = (res.text || '').includes('pgl-evil.example')
+        || header(res, 'location').includes('pgl-evil.example');
+      const cc = header(res, 'cache-control');
+      const cacheable = /(public|s-maxage|max-age=[1-9])/i.test(cc)
+        || Boolean(header(res, 'x-cache') || header(res, 'age')
+          || header(res, 'cf-cache-status'));
+      lines.push(`${name} -> ${res.status}${reflected ? ' reflected' : ''}${cacheable ? ' cacheable' : ''}`);
+      if (reflected && cacheable) finding = name;
+      else if (reflected) reflectedUncacheable = name;
+    }
+    deep('deep:cache-poisoning-unkeyed',
+      finding ? 'finding' : exercised && !reflectedUncacheable ? 'blocked' : 'inconclusive',
+      exercised
+        ? `unkeyed-header probes on the base page: ${lines.join('; ')}; `
+          + (finding
+            ? `VULNERABILITY INDICATOR: ${finding} is reflected into a cacheable response (shared cache may serve the poisoned copy)`
+            : reflectedUncacheable
+              ? `${reflectedUncacheable} reflected but response is not marked cacheable; shared-cache poisoning cannot be confirmed`
+              : 'no unkeyed header reflected')
+        : 'base page did not answer unkeyed-header probes');
+  }
+
+  // ---- Header-override access (X-Original-URL / XFF trust) ----
+  {
+    const adminMarker = /(admin dashboard|admin panel|administrator|manage users)/i;
+    const baselineSearch = await prober.probe(at('/search?q=pangoline'));
+    const baselineAdmin = await prober.probe(at('/admin'));
+    const lines = [`GET /admin unauthenticated -> ${baselineAdmin.status || 0}`];
+    let finding = null;
+    for (const [label, url, headers] of [
+      ['X-Original-URL: /admin', at('/search?q=pangoline'), { 'x-original-url': '/admin' }],
+      ['X-Rewrite-URL: /admin', at('/search?q=pangoline'), { 'x-rewrite-url': '/admin' }],
+      ['X-Forwarded-For: 127.0.0.1 on /admin', at('/admin'),
+        { 'x-forwarded-for': '127.0.0.1', 'x-real-ip': '127.0.0.1' }],
+    ]) {
+      const res = await prober.probe(url, { headers });
+      const hit = res.status === 200 && adminMarker.test(res.text || '')
+        && !(label.startsWith('X-Forwarded') && adminMarker.test(baselineAdmin.text || ''))
+        && !(label.startsWith('X-') && !label.startsWith('X-Forwarded')
+          && adminMarker.test(baselineSearch.text || ''));
+      lines.push(`${label} -> ${res.status || res.error || 0}${hit ? ' admin-content' : ''}`);
+      if (hit) finding = label;
+    }
+    deep('deep:header-override-access',
+      finding ? 'finding' : baselineAdmin.status ? 'blocked' : 'inconclusive',
+      `header-override probes: ${lines.join('; ')}; `
+      + (finding
+        ? `VULNERABILITY: ${finding} returned admin content without authentication (proxy/header trust)`
+        : 'no override header returned admin content'));
+  }
+
+  // ---- HTTP parameter pollution on the cart form ----
+  {
+    const cartForm = surface.forms.find((f) => f.method === 'post'
+      && f.inputs.some((i) => /^(quantity|qty)$/i.test(i.name))
+      && !/(pay|confirm|place)/i.test(f.action.pathname));
+    if (!cartForm) {
+      deep('deep:http-parameter-pollution', 'inconclusive',
+        'no cart/quantity POST form discovered for duplicate-parameter probes');
+    } else {
+      const baseFields = new URLSearchParams(formFields(cartForm)).toString();
+      const qtyName = cartForm.inputs.find((i) => /^(quantity|qty)$/i.test(i.name)).name;
+      const priceInput = cartForm.inputs.find((i) => /^(price|amount|total)$/i.test(i.name));
+      const lines = [];
+      let finding = null;
+      const probes = [[qtyName, '-5', /(total[^0-9-]*-\d|quantity[^0-9-]*-5)/i]];
+      if (priceInput) probes.push([priceInput.name, '0', /(total[^0-9]*0(\.0+)?\b)/i]);
+      for (const [name, value, acceptRe] of probes) {
+        const res = await prober.probe(cartForm.action, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: `${baseFields}&${encodeURIComponent(name)}=${encodeURIComponent(value)}`,
+        });
+        const accepted = res.status >= 200 && res.status < 300
+          && acceptRe.test(res.text || '');
+        lines.push(`POST ${cartForm.action.pathname} duplicate ${name} (valid first, tampered second) -> ${res.status || res.error || 0}${accepted ? ' tampered-value-accepted' : ''}`);
+        if (accepted) finding = name;
+      }
+      deep('deep:http-parameter-pollution',
+        finding ? 'finding' : 'blocked',
+        `${lines.join('; ')}; `
+        + (finding
+          ? `VULNERABILITY: duplicate ${finding} parameter — the tampered second value won over the validated first value`
+          : 'duplicate tampered parameter values were not accepted'));
+    }
+  }
+
+  // ---- OSINT / cloud exposure ----
+  {
+    const providers = [
+      ['AWS S3', /s3[.-][a-z0-9-]*\.amazonaws\.com|s3\.amazonaws\.com/i],
+      ['Google Cloud Storage', /storage\.googleapis\.com/i],
+      ['Azure Blob', /blob\.core\.windows\.net/i],
+      ['Firebase', /firebaseio\.com|firebasestorage\.googleapis\.com/i],
+      ['DigitalOcean Spaces', /digitaloceanspaces\.com/i],
+      ['Cloudflare R2', /r2\.cloudflarestorage\.com/i],
+    ];
+    const hits = providers.filter(([, re]) => re.test(allText)).map(([name]) => name);
+    deep('deep:cloud-storage-exposure',
+      hits.length ? 'finding' : 'blocked',
+      hits.length
+        ? `VULNERABILITY SURFACE: cloud-storage reference(s) in crawled pages/scripts: ${hits.join(', ')} `
+          + '(bucket/container names not stored; the bucket itself was not fetched — it is outside the authorised origin — verify listing/ACL manually)'
+        : 'no cloud-storage reference in crawled pages/scripts');
+  }
+  {
+    const lines = [];
+    let finding = null;
+    for (const p of ['/latest/meta-data/', '/latest/meta-data/iam/security-credentials/',
+      '/metadata/v1/', '/computeMetadata/v1/']) {
+      const res = await prober.probe(at(p));
+      lines.push(`GET ${p} -> ${res.status || res.error || 0}`);
+      if (res.status === 200 && !isSoft404(res, ctx)
+        && /(ami-id|instance-id|iam\/|security-credentials|accesskey|computeMetadata)/i.test(res.text || '')) {
+        finding = p;
+      }
+    }
+    deep('deep:cloud-metadata-exposure',
+      finding ? 'finding' : 'blocked',
+      `cloud metadata paths on the authorised origin: ${lines.join('; ')}; `
+      + (finding
+        ? `VULNERABILITY: ${finding} served instance-metadata content through the web origin`
+        : 'no metadata content served through the web origin'));
+  }
+  {
+    const emails = new Set((pagesText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [])
+      .map((e) => e.toLowerCase())
+      .filter((e) => !/@(example\.(com|invalid|org)|pangoline)/i.test(e)));
+    const phones = new Set(pagesText.match(/(?:\+\d[\d\s-]{7,}\d|\(\d{3}\)\s?\d{3}[- ]\d{4})/g) || []);
+    const finding = emails.size >= 3 || phones.size >= 2
+      || (emails.size >= 2 && phones.size >= 1);
+    deep('deep:osint-people-exposure',
+      finding ? 'finding' : 'blocked',
+      `crawled pages expose ${emails.size} distinct e-mail address(es) and ${phones.size} phone-shaped string(s) (values not stored); `
+      + (finding
+        ? 'VULNERABILITY SURFACE: staff contact details harvestable for phishing/credential stuffing — publish role contacts or a form instead'
+        : 'below the harvestable-staff-directory threshold'));
+  }
+  {
+    const hostname = finalUrl.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(hostname) || isLocalHostname(hostname) || !hostname.includes('.')) {
+      deep('deep:dns-email-auth', 'inconclusive',
+        'target host is an IP/local name; SPF/DMARC DNS posture not applicable');
+    } else {
+      const domain = takeoverBaseDomain(hostname);
+      const resolveTxt = (ctx.dnsResolvers && ctx.dnsResolvers.resolveTxt)
+        || ((host) => dns.promises.resolveTxt(host));
+      const txtOf = async (host) => {
+        try {
+          const records = await withDnsTimeout(
+            Promise.resolve(resolveTxt(host)), DNS_LOOKUP_TIMEOUT_MS);
+          return (records || []).map((r) => (Array.isArray(r) ? r.join('') : String(r)));
+        } catch { return null; }
+      };
+      const [spf, dmarc] = [await txtOf(domain), await txtOf(`_dmarc.${domain}`)];
+      if (spf === null && dmarc === null) {
+        deep('deep:dns-email-auth', 'inconclusive',
+          `TXT lookups for ${domain} and _dmarc.${domain} failed/timed out; SPF/DMARC posture undecidable`);
+      } else {
+        const assessed = assessEmailAuth(spf || [], dmarc || []);
+        deep('deep:dns-email-auth', assessed.status,
+          `${domain}: ${assessed.evidence}`
+          + (assessed.status === 'finding'
+            ? ' — VULNERABILITY SURFACE: domain spoofing/phishing from this domain is not prevented'
+            : ''));
+      }
+    }
+  }
+
+  // ---- Stored XSS via comment-shaped forms ----
+  {
+    const form = surface.forms.find((f) => f.method === 'post'
+      && f.inputs.some((i) => /^(comment|message|review|feedback|body|content|text)$/i.test(i.name))
+      && !/(pay|payment|order|delete|remove|login|logout)/i.test(f.action.pathname));
+    if (!form) {
+      deep('deep:xss-stored', 'inconclusive',
+        'no comment/message POST form discovered for a stored-XSS marker');
+    } else {
+      const field = form.inputs.find((i) => /^(comment|message|review|feedback|body|content|text)$/i.test(i.name));
+      const marker = `pglstored${crypto.randomBytes(4).toString('hex')}`;
+      const payload = `<svg onload=${marker}>`;
+      const overrides = { [field.name]: payload };
+      for (const input of form.inputs) {
+        if (/email/i.test(input.name)) overrides[input.name] = 'pangoline-probe@example.invalid';
+        else if (/name|title/i.test(input.name)) overrides[input.name] = 'pangoline-probe';
+      }
+      const post = await submitForm(ctx, form, overrides,
+        session ? sessionHeaders(session) : {});
+      const lines = [`POST ${form.action.pathname} harmless stored marker -> ${post.status || post.error || 0}`];
+      let persisted = null;
+      let escapedOnly = false;
+      const readPaths = [...new Set([form.page.pathname, form.action.pathname])];
+      for (const p of readPaths) {
+        const res = await prober.probe(at(p),
+          session ? { headers: sessionHeaders(session) } : {});
+        lines.push(`GET ${p} -> ${res.status || res.error || 0}`);
+        if ((res.text || '').includes(payload)) persisted = p;
+        else if ((res.text || '').includes(marker)) escapedOnly = true;
+      }
+      deep('deep:xss-stored',
+        persisted ? 'finding' : post.status ? 'blocked' : 'inconclusive',
+        `${lines.join('; ')}; `
+        + (persisted
+          ? `VULNERABILITY: stored marker payload served unescaped on ${persisted} (stored XSS; marker only, no script executed by this runner)`
+          : escapedOnly
+            ? 'stored marker served only in escaped form'
+            : 'stored marker not served back unescaped on the form/action page'));
+    }
+  }
+
+  // ---- DOM XSS + postMessage (script analysis) ----
+  {
+    const scriptUnits = [
+      ...surface.scripts.filter(({ res }) => res.status === 200)
+        .map(({ url, res }) => ({ label: url.pathname, text: res.text || '' })),
+      ...[...surface.pages.values()]
+        .filter(({ res }) => /<script/i.test(res.text || ''))
+        .map(({ url, res }) => ({ label: `${url.pathname} (inline)`, text: res.text || '' })),
+    ];
+    const domHits = [];
+    const pmHits = [];
+    for (const unit of scriptUnits) {
+      const scanned = scanDomXss(unit.text);
+      if (scanned.dom.length) domHits.push(`${unit.label}: ${scanned.dom[0]}`);
+      if (scanned.postMessage) pmHits.push(unit.label);
+    }
+    deep('deep:xss-dom-sink',
+      domHits.length ? 'finding' : scriptUnits.length ? 'blocked' : 'inconclusive',
+      scriptUnits.length
+        ? `${scriptUnits.length} script unit(s) analysed for source->sink shapes; `
+          + (domHits.length
+            ? `VULNERABILITY: ${domHits.join('; ')} (static shape; confirm in a browser)`
+            : 'no URL/referrer source reaches an HTML/eval sink')
+        : 'no same-origin or inline script was fetched to analyse');
+    deep('deep:xss-postmessage',
+      pmHits.length ? 'finding' : scriptUnits.length ? 'blocked' : 'inconclusive',
+      scriptUnits.length
+        ? `${scriptUnits.length} script unit(s) analysed for message listeners; `
+          + (pmHits.length
+            ? `VULNERABILITY: message listener without an origin check handling message data in ${pmHits.join(', ')} (cross-origin DOM XSS shape)`
+            : 'no unchecked-origin message listener found')
+        : 'no same-origin or inline script was fetched to analyse');
+  }
+
+  // ---- GraphQL field authorisation / GET mutation / errors ----
+  {
+    let gqlUrl = surface.graphqlUrl || null;
+    if (!gqlUrl) {
+      for (const p of ['/graphql', '/api/graphql']) {
+        const res = await prober.probe(at(p), {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query: '{__typename}' }),
+        });
+        if (res.status && res.status !== 404 && !isSoft404(res, ctx)) { gqlUrl = at(p); break; }
+      }
+    }
+    if (!gqlUrl) {
+      for (const id of ['deep:graphql-field-authz', 'deep:graphql-get-mutation',
+        'deep:graphql-error-disclosure']) {
+        deep(id, 'inconclusive', 'no GraphQL endpoint answered (discovered or /graphql, /api/graphql)');
+      }
+    } else {
+      const gqlPost = (query) => prober.probe(gqlUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query }),
+      });
+      const lines = [];
+      let fieldFinding = null;
+      let fieldAnswered = 0;
+      for (const fieldName of ['users', 'me', 'admin']) {
+        const res = await gqlPost(`{${fieldName}{id email}}`);
+        lines.push(`{${fieldName}} unauthenticated -> ${res.status || res.error || 0}`);
+        if (!res.status) continue;
+        fieldAnswered += 1;
+        let parsed = null;
+        try { parsed = JSON.parse(res.text || ''); } catch { parsed = null; }
+        const data = parsed && parsed.data && parsed.data[fieldName];
+        const hasRecords = Array.isArray(data) ? data.length > 0
+          : Boolean(data && (data.email || data.id));
+        if (res.status === 200 && hasRecords && !(parsed.errors && parsed.errors.length)) {
+          fieldFinding = fieldName;
+        }
+      }
+      deep('deep:graphql-field-authz',
+        fieldFinding ? 'finding' : fieldAnswered ? 'blocked' : 'inconclusive',
+        `POST ${gqlUrl.pathname} sensitive-field queries without authentication: ${lines.join('; ')}; `
+        + (fieldFinding
+          ? `VULNERABILITY: {${fieldFinding}} returned records unauthenticated (resolver authorisation missing; record contents not stored)`
+          : 'no sensitive field returned records unauthenticated'));
+      const getUrl = new URL(gqlUrl.toString());
+      getUrl.searchParams.set('query', 'mutation{__typename}');
+      const getRes = await prober.probe(getUrl);
+      const getExecuted = getRes.status === 200
+        && /"__typename"\s*:/.test(getRes.text || '')
+        && !/"errors"/.test(getRes.text || '');
+      deep('deep:graphql-get-mutation',
+        getExecuted ? 'finding' : getRes.status ? 'blocked' : 'inconclusive',
+        `GET ${gqlUrl.pathname}?query=mutation{__typename} -> ${getRes.status || getRes.error || 0}; `
+        + (getExecuted
+          ? 'VULNERABILITY: GraphQL mutation executed over GET (CSRF-able state change shape; __typename only, nothing mutated)'
+          : 'mutation over GET was not executed'));
+      const errRes = await gqlPost('{__typename');
+      const errMarkers = [
+        [/stack trace|Traceback/i, 'stack trace'],
+        [/\bat [\w.$]+\([\w./]+:\d+:\d+\)/, 'JS stack frame with path'],
+        [/SQLSTATE|ORA-\d{5}|PG::|sqlite3\./i, 'database error'],
+        [/\/var\/www\/|\/home\/[\w-]+\/|[A-Z]:\\inetpub\\/i, 'filesystem path'],
+      ].filter(([re]) => re.test(errRes.text || '')).map(([, label]) => label);
+      deep('deep:graphql-error-disclosure',
+        errMarkers.length ? 'finding' : errRes.status ? 'blocked' : 'inconclusive',
+        `POST ${gqlUrl.pathname} malformed query -> ${errRes.status || errRes.error || 0}; `
+        + (errMarkers.length
+          ? `VULNERABILITY: error response discloses ${errMarkers.join(', ')} (body not stored)`
+          : 'error response discloses no internals'));
+    }
+  }
+
+  // ---- Business race / idempotency / step-skip / amount bounds ----
+  const cartForm = surface.forms.find((f) => f.method === 'post'
+    && f.inputs.some((i) => /^(quantity|qty|coupon|discount|promo)$/i.test(i.name))
+    && !/(pay|payment|confirm|place)/i.test(f.action.pathname));
+  {
+    const couponInput = cartForm
+      && cartForm.inputs.find((i) => /^(coupon|discount|promo|voucher)/i.test(i.name));
+    if (!cartForm || !couponInput) {
+      deep('deep:race-coupon-double-apply', 'inconclusive',
+        'no coupon field on a discovered cart form for parallel double-apply probes');
+    } else {
+      const results = await Promise.all(Array.from({ length: 10 }, () => submitForm(
+        ctx, cartForm, { [couponInput.name]: 'PANGOLINE-PROBE-100' },
+        session ? sessionHeaders(session) : {})));
+      const applied = results.filter((r) => /(discount applied|coupon applied)/i.test(r.text || '')).length;
+      const statuses = results.map((r) => r.status || 0);
+      deep('deep:race-coupon-double-apply',
+        applied > 1 ? 'finding' : statuses.some(Boolean) ? 'blocked' : 'inconclusive',
+        `10 parallel identical coupon submissions to ${cartForm.action.pathname} (cart-level only, no order placed) -> statuses ${statuses.join(',')}; discount-applied marker x${applied}; `
+        + (applied > 1
+          ? 'VULNERABILITY: the same coupon applied more than once under parallelism (non-atomic redemption)'
+          : 'coupon did not double-apply under parallelism'));
+    }
+  }
+  {
+    if (!cartForm) {
+      deep('deep:business-idempotency', 'inconclusive',
+        'no cart form discovered for idempotency-key replay probes');
+    } else {
+      const key = `pgl-idem-${crypto.randomBytes(6).toString('hex')}`;
+      const headers = {
+        'idempotency-key': key,
+        ...(session ? sessionHeaders(session) : {}),
+      };
+      const first = await submitForm(ctx, cartForm, {}, headers);
+      const second = await submitForm(ctx, cartForm, {}, headers);
+      const idOf = (res) => {
+        const m = (res.text || '').match(/(?:cartId|orderId|cart_id|order_id)["']?\s*[:=]\s*["']?([A-Za-z0-9-]+)/i);
+        return m ? m[1] : null;
+      };
+      const [firstId, secondId] = [idOf(first), idOf(second)];
+      deep('deep:business-idempotency',
+        firstId && secondId && firstId !== secondId ? 'finding'
+          : (firstId && secondId && firstId === secondId) || second.status === 409 ? 'blocked'
+            : 'inconclusive',
+        `same Idempotency-Key submitted twice to ${cartForm.action.pathname} (cart-level only) -> ${first.status || 0} then ${second.status || 0}; `
+        + (firstId && secondId
+          ? (firstId !== secondId
+            ? 'VULNERABILITY: replay with the same idempotency key created a second cart/order identifier (identifiers not stored)'
+            : 'replay returned the same cart/order identifier')
+          : second.status === 409
+            ? 'replay rejected with 409'
+            : 'no cart/order identifier in responses, so duplicate creation cannot be judged'));
+    }
+  }
+  {
+    const lines = [];
+    let finding = null;
+    let answered = 0;
+    for (const p of ['/checkout/success', '/order/complete', '/payment/success', '/checkout/complete']) {
+      const res = await prober.probe(at(p));
+      lines.push(`GET ${p} unauthenticated -> ${res.status || res.error || 0}`);
+      if (!res.status) continue;
+      answered += 1;
+      if (res.status === 200 && !isSoft404(res, ctx)
+        && /(order confirmed|payment successful|thank you for your order|checkout complete|order complete)/i
+          .test(res.text || '')) {
+        finding = p;
+      }
+    }
+    deep('deep:business-step-skip',
+      finding ? 'finding' : answered ? 'blocked' : 'inconclusive',
+      `checkout step-skip probes (GET only, no payment/order submitted): ${lines.join('; ')}; `
+      + (finding
+        ? `VULNERABILITY: ${finding} shows a completed-order/payment success state without authentication, cart or payment`
+        : 'no success state reachable by skipping checkout steps'));
+  }
+  {
+    if (!cartForm) {
+      deep('deep:business-amount-boundary', 'inconclusive',
+        'no cart form discovered for amount/quantity boundary probes');
+    } else {
+      const qtyInput = cartForm.inputs.find((i) => /^(quantity|qty|count)$/i.test(i.name));
+      const priceInput = cartForm.inputs.find((i) => /^(price|amount|total)$/i.test(i.name));
+      const probes = [];
+      if (qtyInput) {
+        probes.push([qtyInput.name, '999999', /(cart updated|added)/i]);
+        probes.push([qtyInput.name, '1.5', /(cart updated|added)/i]);
+      }
+      if (priceInput) probes.push([priceInput.name, '-100', /(total[^0-9-]*-\d|cart updated)/i]);
+      const lines = [];
+      let finding = null;
+      for (const [name, value, acceptRe] of probes) {
+        const res = await submitForm(ctx, cartForm, { [name]: value },
+          session ? sessionHeaders(session) : {});
+        const accepted = res.status >= 200 && res.status < 300
+          && acceptRe.test(res.text || '')
+          && !/(invalid|error|rejected|must be|not allowed)/i.test(res.text || '');
+        lines.push(`${name}=${value} -> ${res.status || res.error || 0}${accepted ? ' accepted' : ''}`);
+        if (accepted) finding = `${name}=${value}`;
+      }
+      deep('deep:business-amount-boundary',
+        finding ? 'finding' : probes.length ? 'blocked' : 'inconclusive',
+        probes.length
+          ? `cart boundary probes (cart-level only): ${lines.join('; ')}; `
+            + (finding
+              ? `VULNERABILITY: boundary value ${finding} was accepted (overflow/fractional/negative amount shape)`
+              : 'boundary values were rejected')
+          : 'cart form has no quantity/price field to boundary-probe');
+    }
   }
 }
 
@@ -5412,7 +6496,7 @@ function countsOf(results) {
   //
   // Full-count reflection: `total`/`listedChecks` are the listed
   // result rows (back-compat). `builtInChecks` is every non-engine
-  // row (URL 155 of 165 listed, GitHub 166 of 172; engine summary
+  // row (URL 183 of 193 listed, GitHub 166 of 172; engine summary
   // rows are excluded so their templates/rules are not double
   // counted, and engine finding rows are matched outcomes, not
   // extra checks). `engineChecksRun` sums engineStats.run over
@@ -5539,7 +6623,7 @@ module.exports = {
   PROFILES, PROFILE, LIMITS, MANUAL_CHECKS, STATIC_RULES, STATIC_CHECK_COUNT,
   BASELINE_CHECK_COUNT, FULL_EXTRA_CHECK_COUNT, DEEP_EXTRA_CHECK_COUNT,
   DEEP_CHECKS, DEEP_PHASES, SENSITIVE_PATHS,
-  JS_SECRET_PATTERNS, scanJsSecrets, analyseImageBytes,
+  JS_SECRET_PATTERNS, scanJsSecrets, analyseImageBytes, scanDomXss, assessEmailAuth,
   TAKEOVER_FINGERPRINTS, TAKEOVER_LABELS, takeoverBaseDomain,
   detectDanglingCname, checkSubdomainTakeover,
   ENGINE_TIMEOUTS_MS, ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS,

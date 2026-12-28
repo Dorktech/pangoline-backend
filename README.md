@@ -911,9 +911,10 @@ Deterministic probes only — no LLM, no AI service, no API key
   12 class-level probes (reflected XSS, SQLi error, SSTI,
   traversal, command injection, open redirect, SSRF parameter,
   host-header, cache poisoning, CRLF, GraphQL introspection,
-  admin surface) and 92 deep checks — 165 planned incl. the 7
+  admin surface) and 120 deep checks — 193 planned incl. the 7
   manual, all features enabled by default. A generic URL cannot
-  run the library catalogue's 464 methods — that needs the app's
+  run the library catalogue's 464 entries (60 distinct probe
+  implementations) — that needs the app's
   own deterministic control endpoint or source — so results are
   labelled `instance`/`class`/`deep`/`engine` and never presented
   as catalogue coverage. Phases, reported in the run's `phase`
@@ -943,7 +944,38 @@ Deterministic probes only — no LLM, no AI service, no API key
   JWT alg/exp/kid + alg=none probe, CORS null/subdomain/
   preflight, authenticated cache + Vary), `transport-cache`
   (HSTS strength, CSP directives, COOP/COEP/CORP,
-  X-Permitted-Cross-Domain-Policies, cookie prefixes) and
+  X-Permitted-Cross-Domain-Policies, cookie prefixes),
+  `advanced` (27 checks: missing-2FA surface + 2FA verify
+  invalid/empty/common-code and throttling probes; OAuth/OIDC
+  discovery grant/PKCE posture, redirect_uri allow-list and
+  state/PKCE enforcement probes; SAML metadata signing posture
+  and unsigned-assertion rejection at the ACS; login account
+  enumeration, known test username vs clearly fake username;
+  HTTP request-smuggling indicators — raw single-connection
+  CL+TE / duplicate Content-Length / obfuscated
+  Transfer-Encoding probes, labelled indicators because
+  front/back-end desync cannot be proved from one origin;
+  cache deception via static-extension suffixes on
+  private-shaped paths and cache poisoning via unkeyed-header
+  reflection into cacheable responses, both labelled
+  indicators; header-override admin access
+  (X-Original-URL/X-Rewrite-URL/X-Forwarded-For trust); HTTP
+  parameter pollution on the cart form; OSINT/cloud exposure —
+  cloud-storage references in pages/scripts (the bucket itself
+  is outside the authorised origin and is never fetched),
+  instance-metadata paths served through the web origin,
+  harvestable staff e-mail/phone counts (values never stored),
+  SPF/DMARC DNS posture; stored XSS via a harmless marker on
+  comment-shaped forms, DOM-XSS source-to-sink and unchecked
+  postMessage listener shapes in same-origin/inline scripts;
+  GraphQL sensitive-field authorisation, mutation-over-GET and
+  error disclosure; business race — parallel coupon
+  double-apply, Idempotency-Key replay, checkout step-skip
+  success states, quantity/amount boundary values, cart-level
+  only, payment/order-confirm endpoints are never submitted).
+  Where a surface is absent (no OAuth/SAML/2FA/GraphQL/cart/
+  comment form, no test account, IP target for DNS) the row is
+  `inconclusive` with the reason, never a pass. And
   `abuse-limits` (race shape, general rate limit, upload
   rejection, webhook signature, external engines). Caps: 900
   built-in requests, concurrency 3, pacing, 5 s per request,
@@ -957,7 +989,9 @@ Deterministic probes only — no LLM, no AI service, no API key
   max 2; `loginUrl` must be same-origin with the target.
   Rejected with `400` for GitHub runs. Credentials
   are held only in job memory, used for generic form/JSON login,
-  IDOR/BOLA, session-fixation and authenticated-cache checks,
+  IDOR/BOLA, session-fixation, authenticated-cache, login-
+  enumeration (username only, one wrong-password attempt) and
+  advanced cart/comment probes,
   and cleared after the run — never stored in the DB, results,
   report, audit log or logs, and never passed to external
   engines. Without 2 logged-in accounts, IDOR/BOLA is
@@ -1138,7 +1172,7 @@ Deterministic probes only — no LLM, no AI service, no API key
   expose a rule count, so they are `counted: false`; httpx/katana
   are fingerprint/discovery (`excludedFromTotal: true`), not
   vulnerability checks. `totalChecks = builtInChecks` (non-engine
-  rows: 155 URL / 166 GitHub) `+ engineChecksRun` (counted engines
+  rows: 183 URL / 166 GitHub) `+ engineChecksRun` (counted engines
   only); `totalIsMinimum: true` ("at least") when an engine that
   ran was partial or uncounted. Absent/not-exercised engines do
   not force a minimum. Runs recorded before `engineStats` existed

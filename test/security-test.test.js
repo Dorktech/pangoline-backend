@@ -22,7 +22,7 @@ const {
   countsOf, buildMarkdownReport, runUrlSecurityTest, parseNmapXml,
   parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
   countNucleiTemplatesFiltered,
-  scanJsSecrets, analyseImageBytes, takeoverBaseDomain,
+  scanJsSecrets, analyseImageBytes, takeoverBaseDomain, scanDomXss, assessEmailAuth,
   detectDanglingCname, checkSubdomainTakeover,
 } = require('../src/security-test');
 
@@ -431,7 +431,11 @@ const FIXTURE_APP_SECRET = 'AKIAIOSFODNN7EXAMPLE';
 function deepFixtureServer(t, { protected: isProtected }) {
   const badLogins = new Map();
   const healthHits = [];
+  const comments = [];
+  const idempotencyKeys = new Map();
   let sidCounter = 0;
+  let twoFaAttempts = 0;
+  let cartCounter = 0;
   // Built with \x26 escapes so the file carries the literal entity
   // text (& < > ") for HTML escaping.
   const esc = (s) => String(s).replace(/&/g, '\x26amp;').replace(/</g, '\x26lt;')
@@ -516,12 +520,32 @@ function deepFixtureServer(t, { protected: isProtected }) {
       if (req.method === 'OPTIONS') {
         return send(200, '', { allow: isProtected ? 'GET, HEAD' : 'GET, TRACE' });
       }
+      // Advanced-check fixture shapes (vulnerable variant only):
+      // header-override admin access, cache-deception suffixes on
+      // private paths, cloud metadata through the web origin.
+      if (!isProtected && (req.headers['x-original-url'] === '/admin'
+        || req.headers['x-rewrite-url'] === '/admin')) {
+        return send(200, '<html><body>admin dashboard</body></html>');
+      }
+      if (!isProtected && (url.pathname === '/account.css' || url.pathname === '/account;.css')) {
+        return send(200, '<html><body>private account owner alice balance 42</body></html>',
+          { 'cache-control': 'public, max-age=60' });
+      }
+      if (!isProtected && url.pathname === '/api/orders/1.css') {
+        return send(200, '{"id":1,"owner":"alice","total":42}',
+          { 'content-type': 'application/json', 'cache-control': 'public, max-age=60' });
+      }
+      if (!isProtected && url.pathname.startsWith('/latest/meta-data')) {
+        return send(200, 'ami-id instance-id iam/security-credentials/fixture-role');
+      }
       switch (url.pathname) {
         case '/': {
           if (!isProtected && url.searchParams.get('debug')==='1') return send(200,'<html><body>debug config environment stack trace</body></html>');
           const headers = isProtected
             ? { 'set-cookie': '__Host-session=anon; Secure; HttpOnly; SameSite=Lax; Path=/' }
-            : { 'set-cookie': 'session=anon; Path=/' };
+            : { 'set-cookie': 'session=anon; Path=/',
+              ...(req.headers['x-forwarded-host']
+                ? { 'cache-control': 'public, max-age=60' } : {}) };
           return send(200, `<html><head><script src="/app.js"></script>`
             + `<script src="https://cdn.example/app.js"${isProtected ? ' integrity="sha384-fixture"' : ''}></script></head><body>`
             + '<a href="/search?q=hello">search</a> <a href="/product?id=1">product</a> '
@@ -531,6 +555,12 @@ function deepFixtureServer(t, { protected: isProtected }) {
             + '<a href="/api/orders/1">order</a> <a href="/api/health">health</a> '
             + '<a href="/admin">admin</a> <a href="/debug">debug</a> '
             + '<a href="/webhooks/payment">webhook</a> '
+            + '<a href="/comments">comments</a> <a href="/account">account</a> '
+            + (!isProtected && req.headers['x-forwarded-host']
+              ? `<link rel="canonical" href="https://${req.headers['x-forwarded-host']}/">` : '')
+            + (isProtected ? ''
+              : '<footer>alice.staff@fixture-shop.test bob.staff@fixture-shop.test '
+                + 'carol.staff@fixture-shop.test +91 98110 12345</footer>')
             + '<img src="/logo.png" alt="logo"> '
             + (isProtected
               ? '<form method="post" action="/logout"><input type="submit" value="logout"></form>'
@@ -540,7 +570,13 @@ function deepFixtureServer(t, { protected: isProtected }) {
         }
         case '/app.js':
           return send(200, "fetch('/api/orders/1'); fetch('/graphql', {method:'POST'});"
-            + (isProtected ? '' : `\nconst leaked = '${FIXTURE_APP_SECRET}';`)
+            + (isProtected
+              ? "\ndocument.getElementById('x').textContent = location.hash.slice(1);"
+                + "\nwindow.addEventListener('message', (e) => { if (e.origin !== location.origin) return; document.title = String(e.data); });"
+              : `\nconst leaked = '${FIXTURE_APP_SECRET}';`
+                + "\nconst bucket = 'https://fixture-backups.s3.amazonaws.com/private/';"
+                + "\ndocument.getElementById('x').innerHTML = location.hash.slice(1);"
+                + "\nwindow.addEventListener('message', (e) => { document.body.innerHTML = e.data; });")
             + '\n//# sourceMappingURL=/app.js.map', { 'content-type': 'text/javascript' });
         case '/logo.png': {
           // Vulnerable: a ZIP archive signature appended after the PNG
@@ -591,7 +627,10 @@ function deepFixtureServer(t, { protected: isProtected }) {
               ? ['__Host-session=anon; Secure; HttpOnly; SameSite=Lax; Path=/',
                 `sid=${sid}; Secure; HttpOnly; SameSite=Lax; Path=/`]
               : ['session=anon; Path=/', `sid=${sid}; Path=/; Domain=127.0.0.1`];
-            return send(200, '<html><body><form method="post" action="/login">'
+            return send(200, '<html><body>'
+              + (isProtected
+                ? '<p>Two-factor authentication (TOTP) is enforced. <a href="/2fa">2FA settings</a></p>' : '')
+              + '<form method="post" action="/login">'
               + (isProtected ? '<input type="hidden" name="csrf_token" value="fixture-csrf">' : '')
               + '<input name="username">'
               + `<input type="password" name="password" autocomplete="${isProtected ? 'current-password' : 'on'}">`
@@ -615,6 +654,10 @@ function deepFixtureServer(t, { protected: isProtected }) {
           const attempts = (badLogins.get(username) || 0) + 1;
           badLogins.set(username, attempts);
           if (isProtected && attempts > 5) return send(429, 'too many attempts');
+          if (!isProtected) {
+            return send(401, DEEP_PASSWORDS[username]
+              ? 'incorrect password' : 'no such user');
+          }
           return send(401, 'invalid credentials');
         }
         case '/logout':
@@ -654,22 +697,42 @@ function deepFixtureServer(t, { protected: isProtected }) {
             + '<input name="currency" value="USD"></form></body></html>');
         case '/cart/add': {
           const fields = new URLSearchParams(body);
-          const quantity = Number(fields.get('quantity') || 1);
-          const price = Number(fields.get('price') || 100);
+          // Vulnerable: duplicate parameters — the last value wins
+          // over the validated first one (parameter pollution).
+          const lastOf = (name, dflt) => {
+            const all = fields.getAll(name);
+            return all.length ? all[all.length - 1] : dflt;
+          };
+          const quantity = Number(isProtected
+            ? (fields.get('quantity') || 1) : lastOf('quantity', '1'));
+          const price = Number(isProtected
+            ? (fields.get('price') || 100) : lastOf('price', '100'));
           const coupon = fields.get('coupon') || '';
           const currency = fields.get('currency') || 'USD';
           if (isProtected) {
             // The protected fixture enforces the CSRF token; the
             // vulnerable one carries the field but never checks it.
             if (fields.get('csrf_token') !== 'cart-csrf') return send(403, 'invalid csrf token');
-            if (!(quantity > 0)) return send(400, 'invalid quantity');
+            if (!Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
+              return send(400, 'invalid quantity');
+            }
             if (price !== 100) return send(400, 'invalid price');
             if (coupon) return send(400, 'unknown coupon');
             if (!['USD', 'EUR'].includes(currency)) return send(400, 'invalid currency');
-            return send(200, `cart updated total: ${quantity * 100} ${currency}`);
+            const idemKey = req.headers['idempotency-key'];
+            if (idemKey && idempotencyKeys.has(idemKey)) {
+              return send(200, `cart updated total: ${quantity * 100} ${currency} cartId: ${idempotencyKeys.get(idemKey)}`);
+            }
+            cartCounter += 1;
+            if (idemKey) idempotencyKeys.set(idemKey, cartCounter);
+            return send(200, `cart updated total: ${quantity * 100} ${currency}`
+              + (idemKey ? ` cartId: ${cartCounter}` : ''));
           }
           const total = coupon ? 0 : quantity * price;
-          return send(200, `cart updated${coupon ? ' discount applied' : ''} total: ${total} ${currency}`);
+          const vulnIdem = req.headers['idempotency-key'];
+          if (vulnIdem) cartCounter += 1;
+          return send(200, `cart updated${coupon ? ' discount applied' : ''} total: ${total} ${currency}`
+            + (vulnIdem ? ` cartId: ${cartCounter}` : ''));
         }
         case '/upload': {
           if (req.method === 'GET') {
@@ -693,6 +756,24 @@ function deepFixtureServer(t, { protected: isProtected }) {
           } catch { query = ''; }
           const json = (status, obj) => send(status, JSON.stringify(obj),
             { 'content-type': 'application/json' });
+          if (req.method === 'GET') {
+            const getQuery = url.searchParams.get('query') || '';
+            if (isProtected) return json(405, { errors: [{ message: 'mutations require POST' }] });
+            if (/mutation/.test(getQuery)) return json(200, { data: { __typename: 'Mutation' } });
+            return json(200, { data: { __typename: 'Query' } });
+          }
+          if (query === '{__typename') {
+            return isProtected
+              ? json(400, { errors: [{ message: 'syntax error' }] })
+              : json(400, { errors: [{ message: 'stack trace at resolver (/var/www/app.js:10:5)' }] });
+          }
+          const sensitiveField = ['users', 'me', 'admin']
+            .find((f) => new RegExp(`\\{${f}\\{`).test(query));
+          if (sensitiveField) {
+            if (isProtected) return json(401, { errors: [{ message: 'unauthorized' }] });
+            const record = { id: 1, email: 'alice@fixture-shop.test' };
+            return json(200, { data: { [sensitiveField]: sensitiveField === 'users' ? [record] : record } });
+          }
           if (isBatch) {
             return isProtected ? json(400, { errors: [{ message: 'batching disabled' }] })
               : json(200, [{ data: { __typename: 'Query' } }]);
@@ -750,6 +831,100 @@ function deepFixtureServer(t, { protected: isProtected }) {
           return isProtected ? send(400, 'bad request') : send(500, 'unserialize error __wakeup failed');
         case '/uploads/':
           return isProtected ? send(403, 'forbidden') : send(200, '<html><title>Index of /uploads</title>Parent Directory</html>');
+        case '/comments': {
+          if (req.method === 'POST') {
+            const fields = new URLSearchParams(body);
+            comments.push(fields.get('comment') || '');
+            return send(200, 'thanks for your comment');
+          }
+          const listed = comments
+            .map((c) => `<div class="comment">${isProtected ? esc(c) : c}</div>`).join('');
+          return send(200, '<html><body><form method="post" action="/comments">'
+            + '<input name="name"><input name="comment"></form>'
+            + listed + '</body></html>');
+        }
+        case '/account': {
+          const user = sessionUser();
+          if (!user) return send(401, 'unauthorized');
+          return send(200, `<html><body>private account owner ${user} balance 42</body></html>`);
+        }
+        case '/2fa':
+          return isProtected
+            ? send(200, '<html><body><p>Two-factor authentication (TOTP)</p>'
+              + '<form method="post" action="/api/2fa/verify"><input name="code"></form></body></html>')
+            : send(404, 'nope');
+        case '/api/2fa/verify': {
+          let code = '';
+          try { code = JSON.parse(body || '{}').code || ''; } catch { code = ''; }
+          if (!isProtected && code === '000000') {
+            return send(200, '{"verified":true}', {
+              'content-type': 'application/json',
+              'set-cookie': 'session=fixture-2fa; Path=/',
+            });
+          }
+          twoFaAttempts += 1;
+          if (isProtected && twoFaAttempts > 3) {
+            return send(429, '{"error":"too many attempts"}', { 'content-type': 'application/json' });
+          }
+          return send(401, '{"error":"invalid code"}', { 'content-type': 'application/json' });
+        }
+        case '/.well-known/openid-configuration': {
+          const origin = `http://${req.headers.host}`;
+          return send(200, JSON.stringify(isProtected ? {
+            issuer: origin,
+            authorization_endpoint: `${origin}/oauth/authorize`,
+            token_endpoint: `${origin}/oauth/token`,
+            grant_types_supported: ['authorization_code', 'refresh_token'],
+            response_types_supported: ['code'],
+            code_challenge_methods_supported: ['S256'],
+          } : {
+            issuer: origin,
+            authorization_endpoint: `${origin}/oauth/authorize`,
+            token_endpoint: `${origin}/oauth/token`,
+            grant_types_supported: ['authorization_code', 'implicit', 'password'],
+            response_types_supported: ['code', 'token', 'id_token token'],
+          }), { 'content-type': 'application/json' });
+        }
+        case '/oauth/authorize': {
+          const redirectUri = url.searchParams.get('redirect_uri') || '';
+          if (!isProtected) {
+            return send(302, '', { location: `${redirectUri}?code=fixture-code` });
+          }
+          let redirectOk = false;
+          try {
+            const parsed = new URL(redirectUri);
+            redirectOk = parsed.host === req.headers.host
+              && parsed.pathname === '/oauth/callback';
+          } catch { redirectOk = false; }
+          if (!redirectOk) return send(400, 'invalid redirect_uri');
+          if (!url.searchParams.get('state') || !url.searchParams.get('code_challenge')) {
+            return send(400, 'state and code_challenge (PKCE) required');
+          }
+          return send(200, 'consent: authorize access?');
+        }
+        case '/saml/metadata': {
+          const origin = `http://${req.headers.host}`;
+          return send(200, isProtected
+            ? `<EntityDescriptor entityID="${origin}"><SPSSODescriptor WantAssertionsSigned="true" AuthnRequestsSigned="true">`
+              + '<KeyDescriptor><X509Certificate>FIXTURECERT</X509Certificate></KeyDescriptor>'
+              + `<AssertionConsumerService Location="https://${req.headers.host}/saml/acs"/></SPSSODescriptor></EntityDescriptor>`
+            : `<EntityDescriptor entityID="${origin}"><SPSSODescriptor WantAssertionsSigned="false" AuthnRequestsSigned="false">`
+              + `<AssertionConsumerService Location="${origin}/saml/acs"/></SPSSODescriptor></EntityDescriptor>`,
+          { 'content-type': 'application/xml' });
+        }
+        case '/saml/acs': {
+          if (isProtected) return send(400, 'invalid signature');
+          return send(200, 'welcome dashboard', {
+            'set-cookie': 'session=fixture-saml; Path=/',
+          });
+        }
+        case '/checkout/success':
+        case '/order/complete':
+        case '/payment/success':
+        case '/checkout/complete':
+          return isProtected
+            ? send(302, '', { location: '/login' })
+            : send(200, '<html><body>order confirmed, payment successful, thank you for your order</body></html>');
         default:
           if (!isProtected && url.pathname==='/' && url.searchParams.get('debug')==='1') return send(200,'<html><body>debug config environment stack trace</body></html>');
           if (url.pathname.startsWith('/pangoline-not-found-')) {
@@ -771,13 +946,52 @@ function deepFixtureServer(t, { protected: isProtected }) {
     }
     socket.end('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
   });
+  // Raw front-end simulating a proxy hop for the smuggling-
+  // indicator probes: ambiguous framing (CL+TE, duplicate CL,
+  // obfuscated TE) is accepted by the vulnerable variant and
+  // rejected 400 by the protected one; everything else is piped
+  // through to the HTTP fixture unchanged.
+  const net = require('node:net');
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      t.after(() => new Promise((done) => {
-        server.close(done);
-        if (server.closeAllConnections) server.closeAllConnections();
-      }));
-      resolve(`http://127.0.0.1:${server.address().port}`);
+      const innerPort = server.address().port;
+      const front = net.createServer((socket) => {
+        let buffered = Buffer.alloc(0);
+        const onData = (chunk) => {
+          buffered = Buffer.concat([buffered, chunk]);
+          const headEnd = buffered.indexOf('\r\n\r\n');
+          if (headEnd < 0 && buffered.length < 16384) return;
+          socket.removeListener('data', onData);
+          const head = buffered.subarray(0, headEnd < 0 ? buffered.length : headEnd)
+            .toString('latin1').toLowerCase();
+          const clCount = (head.match(/\r\ncontent-length\s*:/g) || []).length;
+          const ambiguous = (clCount > 0 && head.includes('transfer-encoding'))
+            || clCount > 1 || head.includes('transfer-encoding:\x0b');
+          if (ambiguous) {
+            socket.end(isProtected
+              ? 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'
+              : 'HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok');
+            return;
+          }
+          const upstream = net.connect(innerPort, '127.0.0.1', () => {
+            upstream.write(buffered);
+            socket.pipe(upstream);
+            upstream.pipe(socket);
+          });
+          upstream.on('error', () => socket.destroy());
+          socket.on('error', () => upstream.destroy());
+        };
+        socket.on('data', onData);
+        socket.on('error', () => {});
+      });
+      front.listen(0, '127.0.0.1', () => {
+        t.after(() => new Promise((done) => {
+          front.close(() => server.close(done));
+          if (front.closeAllConnections) front.closeAllConnections();
+          if (server.closeAllConnections) server.closeAllConnections();
+        }));
+        resolve(`http://127.0.0.1:${front.address().port}`);
+      });
     });
   });
 }
@@ -814,7 +1028,7 @@ async function deepRun(t, { protected: isProtected, realEngines = false }) {
 }
 
 test('deep profile: planned total, vulnerable fixture findings, credentials never stored', async (t) => {
-  assert.equal(plannedTotal('url', 'deep-deterministic'), 165);
+  assert.equal(plannedTotal('url', 'deep-deterministic'), 193);
   const { base, dir, op, run, results, durationMs } = await deepRun(t, { protected: false });
   assert.equal(run.status, 'complete', JSON.stringify(run));
   assert.equal(run.phase, 'abuse-limits');
@@ -837,7 +1051,19 @@ test('deep profile: planned total, vulnerable fixture findings, credentials neve
     'deep:content-discovery', 'class:graphql-introspection',
     'deep:js-secrets', 'deep:image-anomaly', 'deep:csrf-enforcement',
     'deep:websocket-origin',
-    'deep:backdoor-shell-paths','deep:backdoor-webshell-signature','deep:backdoor-debug-endpoints','deep:backdoor-install-setup','deep:backdoor-unauth-admin-api','deep:backdoor-default-creds-surface','deep:backdoor-cron-unauth','deep:backdoor-upload-execute','deep:backdoor-ssrf-internal','deep:backdoor-deserialization','deep:backdoor-hidden-params','deep:backdoor-listing-upload-dirs']) {
+    'deep:backdoor-shell-paths','deep:backdoor-webshell-signature','deep:backdoor-debug-endpoints','deep:backdoor-install-setup','deep:backdoor-unauth-admin-api','deep:backdoor-default-creds-surface','deep:backdoor-cron-unauth','deep:backdoor-upload-execute','deep:backdoor-ssrf-internal','deep:backdoor-deserialization','deep:backdoor-hidden-params','deep:backdoor-listing-upload-dirs',
+    'deep:auth-2fa-surface', 'deep:auth-2fa-verify-bypass',
+    'deep:oauth-discovery', 'deep:oauth-redirect-uri', 'deep:oauth-state-pkce',
+    'deep:saml-metadata', 'deep:saml-acs-unsigned', 'deep:login-enumeration',
+    'deep:http-smuggling-indicators', 'deep:cache-deception',
+    'deep:cache-poisoning-unkeyed', 'deep:header-override-access',
+    'deep:http-parameter-pollution', 'deep:cloud-storage-exposure',
+    'deep:cloud-metadata-exposure', 'deep:osint-people-exposure',
+    'deep:xss-stored', 'deep:xss-dom-sink', 'deep:xss-postmessage',
+    'deep:graphql-field-authz', 'deep:graphql-get-mutation',
+    'deep:graphql-error-disclosure', 'deep:race-coupon-double-apply',
+    'deep:business-idempotency', 'deep:business-step-skip',
+    'deep:business-amount-boundary',]) {
     assert.equal(byId(results, id).status, 'finding', `${id}: ${byId(results, id).evidence}`);
   }
   // The JS-secret finding names the pattern only: the matched key value
@@ -848,6 +1074,8 @@ test('deep profile: planned total, vulnerable fixture findings, credentials neve
   // IP/local targets: the DNS CNAME takeover check is not applicable.
   assert.equal(byId(results, 'deep:subdomain-takeover').status, 'inconclusive');
   assert.match(byId(results, 'deep:subdomain-takeover').evidence, /not applicable/);
+  // IP target: SPF/DMARC posture is not applicable either.
+  assert.equal(byId(results, 'deep:dns-email-auth').status, 'inconclusive');
   assert.equal(byId(results, 'deep:test-account-login').status, 'blocked');
   assert.match(byId(results, 'deep:test-account-login').evidence, /alice-account.*succeeded/);
   for (const tool of ['httpx', 'katana', 'ffuf', 'nuclei', 'dalfox', 'sqlmap', 'commix', 'nikto', 'zap', 'nmap']) {
@@ -897,11 +1125,45 @@ test('deep profile: protected fixture, same set, fewer findings, IDOR/business b
     'deep:jwt-none-alg', 'deep:login-rate-limit', 'deep:session-fixation',
     'deep:rate-limit-general', 'class:graphql-introspection',
     'deep:js-secrets', 'deep:image-anomaly', 'deep:csrf-enforcement',
-    'deep:websocket-origin']) {
+    'deep:websocket-origin',
+    'deep:auth-2fa-surface', 'deep:auth-2fa-verify-bypass',
+    'deep:oauth-discovery', 'deep:oauth-redirect-uri', 'deep:oauth-state-pkce',
+    'deep:saml-metadata', 'deep:saml-acs-unsigned', 'deep:login-enumeration',
+    'deep:http-smuggling-indicators', 'deep:cache-deception',
+    'deep:cache-poisoning-unkeyed', 'deep:header-override-access',
+    'deep:http-parameter-pollution', 'deep:cloud-storage-exposure',
+    'deep:cloud-metadata-exposure', 'deep:osint-people-exposure',
+    'deep:xss-stored', 'deep:xss-dom-sink', 'deep:xss-postmessage',
+    'deep:graphql-field-authz', 'deep:graphql-get-mutation',
+    'deep:graphql-error-disclosure', 'deep:race-coupon-double-apply',
+    'deep:business-idempotency', 'deep:business-step-skip',
+    'deep:business-amount-boundary',]) {
     assert.equal(byId(prot.results, id).status, 'blocked',
       `${id}: ${byId(prot.results, id).evidence}`);
   }
   assert.equal(byId(prot.results, 'deep:subdomain-takeover').status, 'inconclusive');
+  assert.equal(byId(prot.results, 'deep:dns-email-auth').status, 'inconclusive');
+});
+
+
+test('advanced helpers: DOM-XSS scanner and SPF/DMARC assessor (vulnerable vs protected shapes)', () => {
+  const vulnJs = "el.innerHTML = location.hash.slice(1);"
+    + "window.addEventListener('message', (e) => { document.body.innerHTML = e.data; });";
+  const protJs = "el.textContent = location.hash.slice(1);"
+    + "window.addEventListener('message', (e) => { if (e.origin !== location.origin) return; document.title = String(e.data); });";
+  assert.ok(scanDomXss(vulnJs).dom.length, 'vulnerable DOM sink detected');
+  assert.equal(scanDomXss(vulnJs).postMessage, true);
+  assert.equal(scanDomXss(protJs).dom.length, 0, 'protected textContent not flagged');
+  assert.equal(scanDomXss(protJs).postMessage, false);
+  // Missing/weak e-mail authentication vs enforced posture.
+  assert.equal(assessEmailAuth([], []).status, 'finding');
+  assert.equal(assessEmailAuth(['v=spf1 +all'], ['v=DMARC1; p=none']).status, 'finding');
+  assert.match(assessEmailAuth(['v=spf1 +all'], []).evidence, /SPF \+all/);
+  assert.equal(assessEmailAuth(
+    ['v=spf1 include:_spf.example.net -all'],
+    ['v=DMARC1; p=reject; rua=mailto:dmarc@example.net']).status, 'blocked');
+  assert.equal(assessEmailAuth(
+    ['v=spf1 ~all'], ['v=DMARC1; p=quarantine']).status, 'blocked');
 });
 
 test('deep profile: old profiles rejected; testAccounts validation (target/origin/count)', async (t) => {
@@ -1383,15 +1645,15 @@ test('fake engines: full-tree Nuclei, headless ZAP, ffuf wordlist, dedupe/cap, n
   assert.equal(byId(results, 'engine:httpx').engineStats.excludedFromTotal, true);
   assert.equal(byId(results, 'engine:katana').engineStats.excludedFromTotal, true);
 
-  // Full-count reflection for this URL fixture: 155 built-in +
+  // Full-count reflection for this URL fixture: 183 built-in +
   // 60 Nuclei templates + ffuf paths; ZAP ran uncounted, so the
   // total is a minimum.
   const urlCounts = countsOf(results);
-  assert.equal(urlCounts.builtInChecks, 155);
+  assert.equal(urlCounts.builtInChecks, 183);
   assert.equal(urlCounts.engineChecksRun, 60 + ffufWords.words);
   assert.equal(urlCounts.engineMatched, 57);
   assert.equal(urlCounts.engineBlocked, 4 + ffufWords.words - 1);
-  assert.equal(urlCounts.totalChecks, 155 + 60 + ffufWords.words);
+  assert.equal(urlCounts.totalChecks, 183 + 60 + ffufWords.words);
   assert.equal(urlCounts.totalIsMinimum, true);
   assert.equal(urlCounts.listedChecks, results.length);
   const argvBlob = ['nuclei-args.json', 'zap-args.json', 'ffuf-args.json']
@@ -1956,7 +2218,9 @@ test('static backdoor scan: planted backdoor vs clean code', () => {
 test('deep static scan: 172 planned, vulnerable vs protected fixture', () => {
   // 159 built-in static checks (incl. coverage + lockfile) + 6 code-engine summaries + 7 manual.
   assert.equal(plannedTotal('github'), 172);
-  assert.ok(plannedTotal('github') >= plannedTotal('url'));
+  // URL and GitHub are different check sets; URL advanced probes
+  // (193 planned) now outnumber the GitHub static set (172).
+  assert.equal(plannedTotal('url'), 193);
   const vuln = scanStaticFiles([
     { path: 'src/app.js', content: "app.get('/admin/users', async (req,res)=>{ await db.query('SELECT * FROM u WHERE id='+req.query.id); res.send('<h1>'+req.query.name+'</h1>'); });\napp.post('/orders', async (req,res)=>{ await Order.create(req.body); const price=req.body.price; });\nconst r=await fetch(req.query.url);" },
     { path: 'src/pay.py', content: "import pickle\nx=pickle.loads(request.data)\nDEBUG = True" },
@@ -2177,7 +2441,7 @@ test('backend web UI: submit URL form, Deep only, full count, audit export', asy
     'id="secPresetMedusa"', 'data-secpreset="https://medusa-test.credestate.cloud"',
     '>Medusa</button>', 'secUrl.value = secPreset.dataset.secpreset',
     'I own / am authorized to test this asset', 'Run Deep test',
-    '165 checks + 10 URL engines', 'checks counted', 'Vulnerability found',
+    '193 checks + 10 URL engines', 'checks counted', 'Vulnerability found',
     'External engines ', 'secPhase(r.phase)',
     'Export log (CSV)', 'audit log', "profile: 'deep-deterministic'",
     "authorized: true"]) {
