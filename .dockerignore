@@ -1,0 +1,8 @@
+data/
+*.db
+*.db-wal
+*.db-shm
+signer-key.json
+node_modules/
+test/
+README.md
