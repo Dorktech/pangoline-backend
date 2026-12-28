@@ -1,0 +1,23 @@
+# Pangoline backend scheduled backup (cron example).
+# Whole data dir, encrypted, then copy offsite with your usual tool.
+# Keep PANGOLINE_BACKUP_PASSPHRASE in a root-only file, separate from
+# the backups themselves. Test a restore regularly (see README).
+#
+# Install: crontab -e  (as the user that owns the data dir)
+# Adjust paths. The archive name carries the date; prune old archives
+# in the offsite copy according to your retention policy.
+
+PANGOLINE_BACKUP_PASSPHRASE_FILE=/etc/pangoline/backup-passphrase
+
+# Daily 02:15 backup of the Docker volume data dir (host path shown;
+# for a compose deployment use: docker compose exec -T backend ...)
+15 2 * * *  PANGOLINE_BACKUP_PASSPHRASE="$(cat /etc/pangoline/backup-passphrase)" \
+  node /opt/pangoline-backend/scripts/backup.js --data-dir /var/lib/pangoline/data \
+  --out "/var/backups/pangoline/pangoline-$(date +\%F).tar.gz.enc" >> /var/log/pangoline-backup.log 2>&1
+
+# Weekly restore drill into a scratch dir (fails loudly in the log if
+# the latest archive does not verify):
+# 30 3 * * 0  PANGOLINE_BACKUP_PASSPHRASE="$(cat /etc/pangoline/backup-passphrase)" \
+#   node /opt/pangoline-backend/scripts/restore.js \
+#   --archive "/var/backups/pangoline/pangoline-$(date +\%F).tar.gz.enc" \
+#   --data-dir /tmp/pangoline-restore-drill --force >> /var/log/pangoline-backup.log 2>&1
