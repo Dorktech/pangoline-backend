@@ -1,0 +1,576 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/health",
+      "markers": [],
+      "handler": "public:public"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/login",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:credentials"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/step-up",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/register",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/workspaces",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/:id/revoke",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/:id/delete-demo",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/workspaces/:id/rotate-key",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator_or_workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/admin/audit",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/admin/retention/purge",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "GET",
+      "path": "/api/licence/state",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/licence/renew-request",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/licence/renewals",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/licence/decide",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/apps",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/apps",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/devices/register",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/devices",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/devices/:id/revoke",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/pairing-codes",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/pairing/pending",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/pairing/redeem",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:pairing_code"
+    },
+    {
+      "method": "GET",
+      "path": "/api/pairing/:id/status",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/pairing/:id/approve",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/pairing/:id/reject",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/rbac/permissions",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/devices/me/grants",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/devices/me/heartbeat",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/activity",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/grants",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/grants",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/devices/:id/repair",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/developers/:id/exit",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/signer/public-key",
+      "markers": [],
+      "handler": "public:public"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tokens/request",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/codes/desktop",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/codes/me",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tokens/desktop-relay/latest",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tokens/verify-code",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tokens/verify",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/tokens/:hash/revoke",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/tokens",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/signals",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/signals",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/signals/:id",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/signals/:id/ack",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/submissions",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/submissions",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/submissions/:submissionId/packet",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/submissions/:submissionId/ack",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/submissions/:submissionId/status",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/fetch-requests",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/fetch-requests",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/fetch-requests/:id/packet",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/fetch-requests/:id",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/fetch-requests/:id/ack",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/emergency-lock",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/emergency-lock/release",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/emergency-lock",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/emergency-lock/state",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "POST",
+      "path": "/api/audit/anchor",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/audit/anchors",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator_or_workspace"
+    },
+    {
+      "method": "GET",
+      "path": "/api/status",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "GET",
+      "path": "/api/settings",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "GET",
+      "path": "/api/guard/status",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "operator:operator"
+    },
+    {
+      "method": "POST",
+      "path": "/api/security-test/runs",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/security-test/runs",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/security-test/runs/export",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/security-test/runs/:id",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "GET",
+      "path": "/api/security-test/runs/:id/report",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "workspace:workspace_or_device"
+    },
+    {
+      "method": "POST",
+      "path": "/api/guard/locks/release",
+      "markers": [
+        "pangolineGuard"
+      ],
+      "handler": "safety:operator"
+    }
+  ]
+}
