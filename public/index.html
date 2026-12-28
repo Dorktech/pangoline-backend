@@ -1,0 +1,1123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>Backend Admin</title>
+<style>
+:root{
+  --bg:#ececee; --panel:#fbfbfc; --panel2:#f4f4f6; --ink:#1c1c1f; --mut:#6e6e76; --faint:#9a9aa2;
+  --line:rgba(20,20,25,.10); --line2:rgba(20,20,25,.06);
+  --side:rgba(232,232,236,.82); --side-ink:#3a3a40;
+  --amber:#b45309; --amber-bg:rgba(217,119,6,.12); --amber-solid:#d97706;
+  --ok:#2f7d4f; --bad:#b3382e;
+  --shadow:0 1px 2px rgba(20,20,30,.05),0 8px 28px rgba(20,20,30,.06);
+  --radius:12px;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#131315; --panel:#1d1d20; --panel2:#242428; --ink:#ececf0; --mut:#a2a2ab; --faint:#74747e;
+    --line:rgba(255,255,255,.11); --line2:rgba(255,255,255,.06);
+    --side:rgba(28,28,32,.86); --side-ink:#c9c9d1;
+    --amber:#f0a13c; --amber-bg:rgba(217,119,6,.18); --amber-solid:#d97706;
+    --ok:#5cb87f; --bad:#e06a5f;
+    --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.35);
+  }
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);
+  padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px));-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+.mono{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:12px;word-break:break-all}
+.mut{color:var(--mut)} .faint{color:var(--faint)} .small{font-size:12px}
+:focus-visible{outline:2px solid var(--amber-solid);outline-offset:1px;border-radius:6px}
+
+/* ---------- frame ---------- */
+.frame{display:grid;grid-template-columns:216px 1fr;grid-template-rows:46px 1fr 28px;height:100dvh;min-height:0}
+.titlebar{grid-column:1/-1;display:flex;align-items:center;gap:10px;padding:0 12px;border-bottom:1px solid var(--line);
+  background:var(--side);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);z-index:30;min-width:0}
+.tb-name{font-weight:650;letter-spacing:-.01em;white-space:nowrap}
+.tb-name span{color:var(--mut);font-weight:500}
+.tb-sep{width:1px;height:20px;background:var(--line);flex:none}
+.selwrap{display:flex;align-items:center;gap:6px;min-width:0}
+.selwrap label{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+select{appearance:none;background:var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6'%3E%3Cpath d='M1 1l3.5 3.5L8 1' fill='none' stroke='%23888' stroke-width='1.5'/%3E%3C/svg%3E") no-repeat right 8px center;
+  border:1px solid var(--line);border-radius:8px;padding:5px 24px 5px 9px;min-height:36px;max-width:210px;font-weight:550}
+.cmdk{margin-left:auto;display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:0 10px;min-height:36px;color:var(--mut);min-width:150px}
+.cmdk kbd{margin-left:auto;font:11px ui-monospace,monospace;color:var(--faint);border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+.owner{display:flex;align-items:center;gap:7px;white-space:nowrap}
+.avatar{width:24px;height:24px;border-radius:50%;background:var(--amber-bg);color:var(--amber);display:grid;place-items:center;font-size:11px;font-weight:700;flex:none}
+.mobilenav{display:none}
+
+/* sidebar */
+.sidebar{background:var(--side);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);border-right:1px solid var(--line);
+  padding:12px 8px;overflow-y:auto;min-height:0}
+.nav-sec{font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);padding:14px 10px 5px}
+.nav-sec:first-child{padding-top:2px}
+.nav-item{display:flex;align-items:center;gap:9px;width:100%;text-align:left;background:none;border:0;border-radius:8px;
+  padding:0 10px;min-height:38px;color:var(--side-ink);font-weight:500}
+.nav-item svg{flex:none;opacity:.65}
+.nav-item:hover{background:var(--panel2)}
+.nav-item.on{background:var(--panel);color:var(--ink);box-shadow:var(--shadow);font-weight:600}
+.nav-item.on svg{opacity:1;color:var(--amber)}
+.nav-count{margin-left:auto;font-size:11px;color:var(--mut);background:var(--panel2);border:1px solid var(--line2);border-radius:20px;padding:0 7px;line-height:18px}
+.nav-count.hot{color:var(--amber);background:var(--amber-bg);border-color:transparent;font-weight:650}
+.side-foot{margin-top:18px;padding:10px;border-top:1px solid var(--line2);color:var(--mut);font-size:12px;line-height:1.6}
+.side-foot b{color:var(--ink);font-weight:600}
+
+/* main */
+.main{overflow-y:auto;min-height:0;padding:18px 20px 28px}
+.wrap{max-width:1180px;margin:0 auto}
+.screen-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:2px 0 14px}
+.screen-head h1{font-size:19px;letter-spacing:-.02em;margin:0;font-weight:680}
+.screen-head .ctx{color:var(--mut)}
+.screen-head .spacer{flex:1}
+.panel{background:var(--panel);border:1px solid var(--line2);border-radius:var(--radius);box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
+.panel h2{font-size:13px;font-weight:650;margin:0 0 10px;letter-spacing:-.005em;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.panel h2 .right{margin-left:auto;font-weight:500;color:var(--mut);font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid2>.panel{min-width:0}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:14px}
+.stat{background:var(--panel);border:1px solid var(--line2);border-radius:var(--radius);box-shadow:var(--shadow);padding:11px 13px;min-width:0}
+.stat .n{font-size:21px;font-weight:680;letter-spacing:-.02em;line-height:1.15}
+.stat .l{color:var(--mut);font-size:11.5px;margin-top:1px}
+.stat .s{font-size:11.5px;margin-top:5px;color:var(--mut);display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+
+/* rows */
+.rows{display:flex;flex-direction:column}
+.row{display:flex;align-items:center;gap:10px;padding:8px 2px;border-top:1px solid var(--line2);min-height:44px;flex-wrap:wrap}
+.row:first-child{border-top:0}
+.row .grow{flex:1;min-width:150px}
+.row .name{font-weight:580}
+.row .sub{color:var(--mut);font-size:12px;margin-top:1px}
+.col{color:var(--mut);white-space:nowrap}
+.col b{color:var(--ink);font-weight:580}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none;vertical-align:1px}
+.dot.ok{background:var(--ok)} .dot.bad{background:var(--bad)} .dot.warn{background:var(--amber-solid)} .dot.grey{background:var(--faint)}
+.tag{display:inline-flex;align-items:center;gap:6px;color:var(--mut);white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:20px;padding:2px 9px;font-size:11.5px;color:var(--mut);white-space:nowrap;background:var(--panel2)}
+.bar{height:5px;border-radius:4px;background:var(--panel2);border:1px solid var(--line2);overflow:hidden;min-width:70px}
+.bar i{display:block;height:100%;background:var(--amber-solid);border-radius:4px;transition:width .5s ease}
+.bar i.ok{background:var(--ok)} .bar i.bad{background:var(--bad)}
+.empty{color:var(--mut);padding:16px 2px;text-align:center}
+
+/* buttons / chips */
+.btn{display:inline-flex;align-items:center;gap:6px;background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:0 12px;min-height:36px;font-weight:560;white-space:nowrap}
+.btn:hover{border-color:var(--faint)}
+.btn.primary{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.btn.danger{color:var(--bad)}
+.btn.danger-solid{background:var(--bad);border-color:var(--bad);color:#fff}
+.btn:disabled{opacity:.42;cursor:not-allowed}
+.btn.sm{min-height:36px;padding:0 10px;font-size:12.5px}
+.actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:0 12px;min-height:34px;font-weight:550;color:var(--mut)}
+.chip.on{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--panel);flex-wrap:wrap}
+.seg button{background:none;border:0;padding:0 13px;min-height:38px;font-weight:550;color:var(--mut)}
+.seg button.on{background:var(--ink);color:var(--panel)}
+.seg button:disabled{opacity:.42;cursor:not-allowed}
+
+/* hourly bars */
+.hours{display:flex;align-items:flex-end;gap:3px;height:76px;margin-top:4px}
+.hours i{flex:1;min-width:2px;background:rgba(217,119,6,.55);border-radius:2px 2px 0 0}
+.hours i.peak{background:#b45309}
+.hours-axis{display:flex;justify-content:space-between;color:var(--faint);font-size:11px;margin-top:6px}
+
+/* status bar */
+.statusbar{grid-column:1/-1;display:flex;align-items:center;gap:14px;padding:0 12px;border-top:1px solid var(--line);
+  background:var(--side);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-size:11.5px;color:var(--mut);
+  white-space:nowrap;overflow:hidden}
+.statusbar .proto{color:var(--amber);font-weight:700;display:flex;align-items:center;gap:6px}
+.statusbar .right{margin-left:auto;display:flex;gap:14px;overflow:hidden}
+
+/* modal / palette / toast */
+.overlay{position:fixed;inset:0;background:rgba(15,15,20,.42);backdrop-filter:blur(3px);display:none;place-items:start center;z-index:60;padding:12vh 14px 14px}
+.overlay.open{display:grid}
+.modal{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 24px 60px rgba(0,0,0,.28);
+  width:100%;max-width:480px;padding:18px}
+.modal h3{margin:0 0 6px;font-size:15px;letter-spacing:-.01em}
+.modal p{margin:0 0 12px;color:var(--mut)}
+.modal .actions{justify-content:flex-end;margin-top:14px}
+.palette{max-width:540px;padding:0;overflow:hidden}
+.palette input{width:100%;border:0;background:none;padding:15px 16px;font-size:15px;outline:none;min-height:52px}
+.palette .list{border-top:1px solid var(--line2);max-height:46vh;overflow-y:auto;padding:6px}
+.pal-item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:none;border:0;border-radius:8px;padding:0 10px;min-height:42px}
+.pal-item.sel{background:var(--amber-bg)}
+.pal-item .hint{margin-left:auto;color:var(--faint);font-size:11.5px}
+#toast{position:fixed;left:50%;bottom:calc(44px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));transform:translate(-50%,16px);
+  background:var(--ink);color:var(--panel);border-radius:10px;padding:10px 15px;font-weight:550;opacity:0;pointer-events:none;
+  transition:opacity .22s,transform .22s;z-index:80;max-width:92vw;text-align:center;box-shadow:0 12px 32px rgba(0,0,0,.25)}
+#toast.show{opacity:1;transform:translate(-50%,0)}
+textarea{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:56px;resize:vertical}
+textarea.err{border-color:var(--bad)}
+.errmsg{color:var(--bad);font-size:12px;margin:6px 0 0;display:none}
+
+/* help */
+.help h2{font-size:14px;margin:20px 0 7px}
+.help h2:first-child{margin-top:0}
+.help p,.help li{color:var(--mut);max-width:72ch}
+.help p{margin:0 0 9px}.help ul{margin:0 0 9px;padding-left:18px}
+.help b{color:var(--ink);font-weight:600}
+.flow{display:flex;gap:0;flex-wrap:wrap;align-items:stretch;margin:12px 0 4px}
+.flow .step{background:var(--panel2);border:1px solid var(--line2);border-radius:10px;padding:9px 12px;flex:1;min-width:128px}
+.flow .step b{display:block;font-size:12.5px}
+.flow .step span{color:var(--mut);font-size:12px}
+.flow .arr{display:grid;place-items:center;padding:0 5px;color:var(--faint)}
+.lock-ic{color:var(--amber);flex:none}
+.danger-zone{border-color:rgba(179,56,46,.35)}
+.big-lock{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+.big-lock .grow{flex:1;min-width:220px}
+.big-lock .t{font-size:15px;font-weight:650}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+@media (max-width:1020px){.stats{grid-template-columns:repeat(3,1fr)}.grid2{grid-template-columns:1fr}}
+@media (max-width:760px){
+  .frame{grid-template-columns:1fr;grid-template-rows:46px 50px 1fr 28px}
+  .sidebar{display:none}
+  .mobilenav{display:flex;align-items:center;gap:9px;padding:6px 10px;border-bottom:1px solid var(--line);background:var(--side)}
+  .mobilenav label{color:var(--faint);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+  .mobilenav select{flex:1;min-width:0}
+  .tb-name,.tb-sep,.selwrap label,.cmdk .cmdk-label,.cmdk kbd,.owner{display:none}
+  .titlebar{gap:7px;padding:0 9px}
+  .selwrap{flex:1;min-width:0}
+  .cmdk{min-width:38px;padding:0 9px;margin-left:0}
+  select{max-width:none;width:100%}
+  .statusbar .right{display:none}
+  .main{padding:14px 12px 26px}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .statusbar .hide-m{display:none}
+}
+
+/* login + forms (same tokens as the approved layout) */
+#login{position:fixed;inset:0;display:grid;place-items:center;background:var(--bg);z-index:90;padding:16px}
+.login-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);width:100%;max-width:360px;padding:24px}
+.login-card h1{font-size:19px;margin:0 0 2px;letter-spacing:-.02em}
+.field{margin:12px 0}.field label{display:block;color:var(--mut);font-size:12px;margin:0 0 4px}
+.field input,.field select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:38px}
+.formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.err{color:var(--bad);font-size:12.5px;min-height:18px;margin:8px 0}
+.notice{border:1px solid var(--amber);background:var(--amber-bg);border-radius:10px;padding:11px 13px;margin-bottom:14px}
+.keybox{background:var(--panel2);border:1px solid var(--line2);border-radius:10px;padding:12px;margin-top:12px}
+.checkrow{display:flex;gap:9px;align-items:center;margin:12px 0;font-weight:550}
+.checkrow input{width:18px;height:18px;accent-color:var(--amber-solid);flex:none}
+.engtable{width:100%;border-collapse:collapse;margin:4px 0 10px}
+.engtable th,.engtable td{text-align:left;padding:6px 8px;border-top:1px solid var(--line2);font-size:12.5px}
+.engtable th{color:var(--mut);font-weight:600;border-top:0}
+.signout{background:none;border:1px solid var(--line);border-radius:8px;padding:5px 10px;min-height:32px;color:var(--mut);font-weight:550;white-space:nowrap}
+</style>
+</head>
+<body>
+<div id="login">
+  <form class="login-card" id="loginForm">
+    <h1>Backend Admin</h1>
+    <div class="mut small">Operator sign-in</div>
+    <div class="field"><label for="loginUser">Username</label><input id="loginUser" autocomplete="username" value="operator"></div>
+    <div class="field"><label for="loginPass">Password</label><input id="loginPass" type="password" autocomplete="current-password"></div>
+    <div class="err" id="loginError"></div>
+    <button class="btn primary" style="width:100%;justify-content:center" type="submit">Sign in</button>
+  </form>
+</div>
+
+<div class="frame" id="app" style="display:none">
+  <header class="titlebar">
+    <div class="tb-name">Backend <span>Admin</span></div>
+    <div class="tb-sep"></div>
+    <div class="selwrap"><label for="wsSel">Workspace</label><select id="wsSel" aria-label="Workspace"></select></div>
+    <button class="cmdk" id="cmdkBtn" aria-label="Open command palette">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <span class="cmdk-label">Search</span><kbd>Ctrl K</kbd>
+    </button>
+    <div class="owner"><div class="avatar" id="ownerAvatar">O</div><div><div style="font-weight:600;line-height:1.15" id="ownerName">Operator</div><div class="faint" style="font-size:11px;line-height:1.15">Licence issuer</div></div></div>
+    <button class="signout" id="logoutBtn" type="button">Sign out</button>
+  </header>
+  <nav class="sidebar" id="sidebar" aria-label="Backend admin"></nav>
+  <div class="mobilenav"><label for="screenSel">Screen</label><select id="screenSel" aria-label="Screen"></select></div>
+  <main class="main" id="main"><div class="wrap" id="wrap"></div></main>
+  <footer class="statusbar">
+    <span class="proto" id="sbMode"><span class="dot warn"></span>Backend</span>
+    <span class="hide-m" id="sbCtx"></span>
+    <span class="right">
+      
+      <span id="sbQueue"></span>
+    </span>
+  </footer>
+</div>
+
+<div class="overlay" id="palOverlay" role="dialog" aria-label="Command palette">
+  <div class="modal palette">
+    <input id="palInput" type="text" placeholder="Search screens" autocomplete="off">
+    <div class="list" id="palList"></div>
+  </div>
+</div>
+<div class="overlay" id="modalOverlay" role="dialog" aria-modal="true">
+  <div class="modal" id="modalBox"></div>
+</div>
+<div id="toast" role="status"></div>
+<script>
+'use strict';
+/* Backend Admin — approved layout, real backend data only.
+   Every number and row comes from the operator API. Empty means
+   empty; a demo workspace is labelled demo and can be deleted. */
+var S = { screen: 'overview', ws: 'all', sigFilter: 'All', secRunId: null, secUrl: '', secAuth: false, secWs: '', secRepo: '', secGhAuth: false, secGhWs: '', secGhToken: '' };
+var D = { workspaces: [], status: null, signals: null, tokens: null,
+  renewals: null, anchors: null, settings: null, emergency: {},
+  secRuns: null, secDetail: null };
+var token = sessionStorage.getItem('backendAdminSession') || '';
+var username = sessionStorage.getItem('backendAdminUser') || '';
+
+var NAV = [
+  ['Operate', [['overview','Overview','grid'],['workspaces','Workspaces','layers'],
+    ['renewals','Renewals','refresh'],['tokens','Tokens','key'],
+    ['routing','Signals','route']]],
+  ['Protect', [['alerts','Alerts','bell'],['security','Security Test','shield']]],
+  ['System', [['anchors','Anchors','hash'],['settings','Settings','gear'],['help','Help','help']]]
+];
+var ICONS = {
+  grid:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  layers:'<path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 13 9 5 9-5"/>',
+  refresh:'<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/>',
+  key:'<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3M13.5 9.5l2.5 2.5"/>',
+  route:'<circle cx="5" cy="19" r="2.2"/><circle cx="19" cy="5" r="2.2"/><path d="M5 16.8V12a3 3 0 0 1 3-3h8a3 3 0 0 0 3-1.8"/>',
+  bell:'<path d="M6 9a6 6 0 0 1 12 0c0 5 2 6 2 6H4s2-1 2-6"/><path d="M10 19a2 2 0 0 0 4 0"/>',
+  hash:'<path d="M9 3 7 21M17 3l-2 18M4 8h17M3 16h17"/>',
+  gear:'<circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/>',
+  help:'<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5A2.5 2.5 0 1 1 12 12.5V14M12 17.5h.01"/>',
+  shield:'<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3Z"/>',
+  lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>'
+};
+function icon(n, s) { return '<svg width="' + (s||16) + '" height="' + (s||16) + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[n] + '</svg>'; }
+function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+function $(id) { return document.getElementById(id); }
+function short(v, n) { var s = String(v == null ? '' : v); return s.length > (n||18) ? s.slice(0, n||18) + '…' : s; }
+function when(v) { return v ? new Date(v).toLocaleString() : '—'; }
+function day(v) { return v ? new Date(v).toLocaleDateString(undefined, {day:'2-digit', month:'short', year:'numeric'}) : '—'; }
+function daysLeft(v) { return v ? Math.ceil((Date.parse(v) - Date.now()) / 86400000) : null; }
+function toast(msg) { var t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(function () { t.classList.remove('show'); }, 3400); }
+function dot(cls) { return '<span class="dot ' + cls + '"></span>'; }
+function wsName(id) { var w = D.workspaces.filter(function (x) { return x.id === id; })[0]; return w ? w.name : short(id, 12); }
+function inCtx(o) { return S.ws === 'all' || o.workspaceId === S.ws || o.id === S.ws; }
+function ctxLabel() { return S.ws === 'all' ? 'All workspaces' : wsName(S.ws); }
+function licenceLabel(st) {
+  return {active:'Active', expiring:'Expiring soon', grace:'Grace period',
+    expired:'Expired', revoked:'Revoked'}[st] || st;
+}
+function statusTag(st) {
+  var cls = {active:'ok', approved:'ok', authorised:'ok', publish_authorised:'ok',
+    acknowledged:'ok', released:'ok', used:'ok', paired:'ok', recorded:'grey',
+    expiring:'warn', grace:'warn', pending:'warn', in_review:'warn', issued:'warn',
+    pending_approval:'warn', locked:'bad', expired:'bad', revoked:'bad',
+    rejected:'bad', returned_to_review:'bad', complete:'ok', blocked:'ok',
+    running:'warn', inconclusive:'warn', failed:'bad', finding:'bad',
+    manual:'grey'}[st] || 'grey';
+  var label = {in_review:'In review', returned_to_review:'Returned to review',
+    publish_authorised:'Publish authorised', pending_approval:'Pending approval',
+    finding:'Vulnerability found', blocked:'Blocked', inconclusive:'Inconclusive',
+    manual:'Manual / uncovered', running:'Running', complete:'Complete',
+    failed:'Failed'}[st]
+    || (st ? st.charAt(0).toUpperCase() + st.slice(1).replace(/_/g, ' ') : '—');
+  return '<span class="tag">' + dot(cls) + esc(label) + '</span>';
+}
+function head(title, right) {
+  return '<div class="screen-head"><h1>' + title + '</h1><span class="ctx">' + esc(ctxLabel())
+    + '</span><span class="spacer"></span>' + (right || '') + '</div>';
+}
+function emptyRow(text) { return '<div class="empty">' + esc(text) + '</div>'; }
+
+async function api(path, opts) {
+  opts = opts || {};
+  var res = await fetch(path, { method: opts.method || 'GET',
+    headers: Object.assign({'content-type':'application/json', authorization:'Bearer ' + token}, opts.headers || {}),
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body) });
+  var data = await res.json().catch(function () { return {}; });
+  if (res.status === 401) { signOut(); throw new Error('Session expired. Sign in again.'); }
+  if (!res.ok) throw new Error((data.error && data.error.message) || ('Request failed (' + res.status + ')'));
+  return data;
+}
+async function stepUp(password, action) {
+  var data = await api('/api/admin/step-up', { method:'POST', body:{password:password, action:action} });
+  return data.stepUpToken;
+}
+
+/* ---------- modal: exact action + operator password (step-up) ---------- */
+function modal(html) { $('modalBox').innerHTML = html; $('modalOverlay').classList.add('open'); }
+function closeModal() { $('modalOverlay').classList.remove('open'); $('modalBox').innerHTML = ''; }
+function confirmWithPassword(title, text, action, confirmLabel, danger) {
+  return new Promise(function (resolve) {
+    modal('<h3>' + esc(title) + '</h3><p>' + esc(text) + '</p>'
+      + '<div class="field"><label for="modalPass">Operator password</label>'
+      + '<input id="modalPass" type="password" autocomplete="current-password"></div>'
+      + '<div class="err" id="modalErr"></div>'
+      + '<div class="actions"><button class="btn" id="modalCancel" type="button">Cancel</button>'
+      + '<button class="btn ' + (danger ? 'danger-solid' : 'primary') + '" id="modalOk" type="button">' + esc(confirmLabel) + '</button></div>');
+    $('modalPass').focus();
+    $('modalCancel').onclick = function () { closeModal(); resolve(null); };
+    $('modalOk').onclick = async function () {
+      try {
+        var step = await stepUp($('modalPass').value, action);
+        closeModal(); resolve(step);
+      } catch (e) { $('modalErr').textContent = e.message; }
+    };
+    $('modalPass').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('modalOk').click(); });
+  });
+}
+function confirmPlain(title, text, confirmLabel, danger) {
+  return new Promise(function (resolve) {
+    modal('<h3>' + esc(title) + '</h3><p>' + esc(text) + '</p>'
+      + '<div class="actions"><button class="btn" id="modalCancel" type="button">Cancel</button>'
+      + '<button class="btn ' + (danger ? 'danger-solid' : 'primary') + '" id="modalOk" type="button">' + esc(confirmLabel) + '</button></div>');
+    $('modalCancel').onclick = function () { closeModal(); resolve(false); };
+    $('modalOk').onclick = function () { closeModal(); resolve(true); };
+  });
+}
+$('modalOverlay').addEventListener('click', function (e) { if (e.target === this) closeModal(); });
+
+/* ---------- data ---------- */
+async function loadCore() {
+  var r = await Promise.all([api('/api/workspaces'), api('/api/status')]);
+  D.workspaces = r[0].workspaces; D.status = r[1];
+  if (S.ws !== 'all' && !D.workspaces.some(function (w) { return w.id === S.ws; })) S.ws = 'all';
+}
+async function loadSignals() { D.signals = (await api('/api/signals')).signals; }
+async function loadTokens() { D.tokens = (await api('/api/tokens')).tokens; }
+async function loadRenewals() { D.renewals = (await api('/api/licence/renewals')).renewals; }
+async function loadAnchors() { D.anchors = (await api('/api/audit/anchors')).anchors; }
+async function loadSettings() { D.settings = await api('/api/settings'); }
+async function loadSecurity() {
+  D.secRuns = (await api('/api/security-test/runs')).runs;
+  if (S.secRunId) {
+    try { D.secDetail = await api('/api/security-test/runs/' + encodeURIComponent(S.secRunId)); }
+    catch (e) { D.secDetail = null; S.secRunId = null; }
+  } else D.secDetail = null;
+}
+function alertSignals() {
+  return (D.signals || []).filter(function (s) {
+    return ['alert','emergency_lock','emergency_release'].indexOf(s.type) > -1; });
+}
+function waitingSignals() {
+  return (D.signals || []).filter(function (s) {
+    return s.state === 'in_review' || s.state === 'returned_to_review'
+      || s.acks.some(function (a) { return a.ackState === 'pending' || a.ackState === 'failed'; }); });
+}
+
+/* ---------- chrome ---------- */
+function renderNav() {
+  var counts = {
+    workspaces: D.workspaces.length,
+    renewals: D.status ? D.status.renewalsPending : 0,
+    routing: waitingSignals().filter(inCtx).length,
+    alerts: alertSignals().filter(inCtx).length,
+    tokens: D.status ? D.status.tokensIssued : 0,
+    anchors: D.status ? D.status.auditAnchors : 0,
+    security: (D.secRuns || []).filter(function (r) { return r.status === 'running'; }).length
+  };
+  var opts = '';
+  NAV.forEach(function (sec) { sec[1].forEach(function (it) {
+    opts += '<option value="' + it[0] + '"' + (S.screen === it[0] ? ' selected' : '') + '>' + esc(it[1]) + '</option>'; }); });
+  $('screenSel').innerHTML = opts;
+  var h = '';
+  NAV.forEach(function (sec) {
+    h += '<div class="nav-sec">' + sec[0] + '</div>';
+    sec[1].forEach(function (it) {
+      var c = counts[it[0]];
+      h += '<button class="nav-item' + (S.screen === it[0] ? ' on' : '') + '" data-nav="' + it[0] + '">'
+        + icon(it[2]) + esc(it[1])
+        + (c ? '<span class="nav-count' + ((it[0] === 'renewals' || it[0] === 'routing' || it[0] === 'alerts') ? ' hot' : '') + '">' + c + '</span>' : '')
+        + '</button>';
+    });
+  });
+  var demo = D.workspaces.filter(function (w) { return w.demo; }).length;
+  h += '<div class="side-foot"><b>' + esc(username || 'Operator') + '</b>'
+    + (D.status && D.status.testingFree ? '<br>Free during testing' : '')
+    + (D.status && D.status.devLan ? '<br>DEV LAN'
+       : D.status && D.status.devMode ? '<br>Dev mode' : '')
+    + (demo ? '<br>' + demo + ' demo' : '') + '</div>';
+  $('sidebar').innerHTML = h;
+  document.querySelectorAll('[data-nav]').forEach(function (b) { b.onclick = function () { go(b.dataset.nav); }; });
+  $('sbCtx').textContent = ctxLabel();
+  $('sbQueue').textContent = waitingSignals().length + ' waiting · ' + alertSignals().length + ' alerts';
+  $('sbMode').innerHTML = dot(D.status && (D.status.devMode || D.status.devLan) ? 'warn' : 'ok')
+    + (D.status && D.status.devLan ? 'DEV LAN' : D.status && D.status.devMode ? 'Dev mode' : 'Backend');
+}
+function renderSelectors() {
+  $('wsSel').innerHTML = '<option value="all">All workspaces</option>'
+    + D.workspaces.map(function (w) {
+        return '<option value="' + esc(w.id) + '"' + (S.ws === w.id ? ' selected' : '') + '>'
+          + esc(w.name) + (w.demo ? ' (demo)' : '') + '</option>'; }).join('');
+}
+function go(screen) { S.screen = screen; render(); $('main').scrollTop = 0; }
+
+/* ---------- screens ---------- */
+function stat(n, l, s) {
+  return '<div class="stat"><div class="n">' + n + '</div><div class="l">' + l + '</div><div class="s">' + s + '</div></div>';
+}
+function scrOverview() {
+  var wss = D.workspaces.filter(inCtx);
+  var sigs = (D.signals || []).filter(inCtx);
+  var toks = (D.tokens || []).filter(inCtx);
+  var liveToks = toks.filter(function (t) { return t.state === 'issued'; });
+  var waiting = waitingSignals().filter(inCtx);
+  var alerts = alertSignals().filter(inCtx);
+  var ren = (D.renewals || []).filter(function (r) { return r.state === 'pending'; }).filter(inCtx);
+  var active = wss.filter(function (w) { return w.licenceState === 'active' || w.licenceState === 'expiring'; }).length;
+  var h = head('Overview', '<button class="btn" data-go="alerts">' + icon('shield', 15) + 'Emergency</button>');
+  if (D.status && D.status.testingFree) {
+    h += '<div class="notice">Free during testing</div>';
+  }
+  if (!D.workspaces.length) {
+h += '<div class="notice">No workspace yet</div>';
+  }
+  h += '<div class="stats">'
+    + stat(wss.length, 'Workspaces', dot(active === wss.length ? 'ok' : 'warn') + active + ' active')
+    + stat(ren.length, 'Renewals', dot(ren.length ? 'warn' : 'ok') + (ren.length ? 'Waiting' : 'Clear'))
+    + stat(liveToks.length, 'Tokens live', dot(liveToks.length ? 'warn' : 'ok') + 'Issued')
+    + stat(waiting.length, 'Signals waiting', dot(waiting.length ? 'warn' : 'ok') + (waiting.length ? 'Pending' : 'Clear'))
+    + stat(alerts.length, 'Alerts', dot(alerts.length ? 'bad' : 'ok') + (alerts.length ? 'Active' : 'None'))
+    + stat((D.anchors || []).filter(inCtx).length, 'Anchors', dot('ok') + 'Hash chain')
+    + '</div>';
+  /* hourly bars from real signal timestamps, last 24 hours */
+  var hours = new Array(24).fill(0), now = Date.now();
+  sigs.forEach(function (s) {
+    var ageH = Math.floor((now - Date.parse(s.createdAt)) / 3600000);
+    if (ageH >= 0 && ageH < 24) hours[23 - ageH]++;
+  });
+  var total24 = hours.reduce(function (a, b) { return a + b; }, 0);
+  var peak = Math.max.apply(null, hours.concat([1]));
+  var states = {};
+  sigs.forEach(function (s) { states[s.state] = (states[s.state] || 0) + 1; });
+  var stateKeys = Object.keys(states).sort();
+  h += '<div class="grid2">'
+    + '<div class="panel"><h2>Signals <span class="right">' + total24 + ' / 24h</span></h2>'
+    + (total24 ? '<div class="hours" role="img" aria-label="Signals per hour, last 24 hours">'
+        + hours.map(function (n, i) {
+            return '<i class="' + (n === peak && n > 0 ? 'peak' : '') + '" style="height:'
+              + Math.max(4, Math.round(n / peak * 100)) + '%" title="' + n + ' signals"></i>'; }).join('')
+        + '</div><div class="hours-axis"><span>24 h ago</span><span>18 h</span><span>12 h</span><span>6 h</span><span>now</span></div>'
+      : emptyRow('No signals'))
+    + '</div>'
+    + '<div class="panel"><h2>Signal states <span class="right"><button class="btn sm" data-go="routing">View</button></span></h2><div class="rows">'
+    + (stateKeys.length ? stateKeys.map(function (st) {
+        var n = states[st], pct = sigs.length ? Math.round(n / sigs.length * 100) : 0;
+        var cls = ['authorised','publish_authorised','released','recorded'].indexOf(st) > -1 ? 'ok'
+          : ['returned_to_review','rejected','locked'].indexOf(st) > -1 ? 'bad' : '';
+        return '<div class="row"><span class="col" style="min-width:190px;white-space:normal">'
+          + esc(st.replace(/_/g, ' ')) + '</span><span class="bar" style="flex:1"><i class="' + cls
+          + '" style="width:' + pct + '%"></i></span><span class="col"><b>' + n + '</b> · ' + pct + '%</span></div>';
+      }).join('') : emptyRow('No signals'))
+    + '</div></div></div>';
+  h += '<div class="grid2">'
+    + '<div class="panel"><h2>Licences <span class="right"><button class="btn sm" data-go="workspaces">View</button></span></h2><div class="rows">'
+    + (wss.length ? wss.map(function (w) {
+        var dl = daysLeft(w.licenceExpiresAt);
+        return '<div class="row"><div class="grow"><div class="name">' + esc(w.name)
+          + (w.demo ? ' <span class="pill">demo</span>' : '') + '</div><div class="sub">'
+          + esc(w.licenceTier) + (w.contactRef ? ' · ' + esc(w.contactRef) : '') + '</div></div>'
+          + '<span class="col">' + (w.licenceState === 'revoked' ? 'Revoked'
+              : dl === null ? 'No expiry' : dl < 0 ? 'Expired ' + day(w.licenceExpiresAt) : dl + ' days left')
+          + '</span>' + statusTag(w.licenceState) + '</div>';
+      }).join('') : emptyRow('No workspaces'))
+    + '</div></div>'
+    + '<div class="panel"><h2>Recent signals <span class="right"><button class="btn sm" data-go="routing">View all</button></span></h2><div class="rows">'
+    + (sigs.length ? sigs.slice(0, 5).map(function (s) {
+        return '<div class="row"><span class="col mono">' + esc(new Date(s.createdAt).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})) + '</span>'
+          + '<div class="grow"><div class="name">' + esc(s.type.replace(/_/g, ' ')) + '</div>'
+          + '<div class="sub">' + esc(wsName(s.workspaceId))
+          + (s.diffHash ? ' · <span class="mono">sha256:' + esc(short(s.diffHash, 12)) + '</span>' : '') + '</div></div>'
+          + statusTag(s.state) + '</div>';
+      }).join('') : emptyRow('No signals'))
+    + '</div></div></div>';
+  return h;
+}
+
+function scrWorkspaces() {
+  var h = head('Workspaces', D.status && D.status.testingFree ? '<span class="pill">Free during testing</span>' : '');
+  h += '<div class="panel"><h2>Create workspace</h2>'
+
+    + '<div class="formgrid">'
+    + '<div class="field" style="margin:0"><label for="wsName">Workspace name</label><input id="wsName" placeholder="Medusa"></div>'
+    + '<div class="field" style="margin:0"><label for="wsContact">Contact (optional)</label><input id="wsContact"></div>'
+    + '<div class="field" style="margin:0"><label for="wsTier">Tier</label><select id="wsTier"><option value="basic">basic</option><option value="advanced">advanced</option></select></div>'
+    + '<div class="field" style="margin:0"><label for="wsDays">Days</label><input id="wsDays" type="number" value="365" min="1"></div>'
+    + '</div><div class="actions" style="margin-top:14px"><button class="btn primary" id="wsCreate" type="button">Create workspace</button></div>'
+    + '<div id="wsResult"></div></div>';
+  h += '<div class="panel"><h2>Workspaces <span class="right">' + D.workspaces.length + ' total</span></h2><div class="rows">';
+  if (!D.workspaces.length) h += emptyRow('No workspaces');
+  D.workspaces.forEach(function (w) {
+    var dl = daysLeft(w.licenceExpiresAt);
+    h += '<div class="row"' + (S.ws === w.id ? ' style="background:var(--amber-bg);border-radius:8px;padding-left:8px;padding-right:8px"' : '') + '>'
+      + '<div class="grow"><div class="name">' + esc(w.name) + (w.demo ? ' <span class="pill">demo</span>' : '') + '</div>'
+      + '<div class="sub mono">' + esc(w.id) + '</div>'
+      + '<div class="sub">Created ' + day(w.createdAt) + (w.contactRef ? ' · ' + esc(w.contactRef) : '') + '</div></div>'
+      + '<span class="col"><b>' + esc(w.licenceTier) + '</b></span>'
+      + '<span class="col" style="min-width:140px">' + (w.licenceState === 'revoked' ? 'Revoked ' + day(w.revokedAt)
+          : 'Expires <b>' + day(w.licenceExpiresAt) + '</b>' + (dl !== null && dl >= 0 ? ' · ' + dl + ' days' : ''))
+      + '</span>' + statusTag(w.licenceState)
+      + '<span class="actions"><button class="btn sm" data-viewws="' + esc(w.id) + '">Signals</button>'
+      + (w.demo ? '<button class="btn sm danger" data-delete-demo="' + esc(w.id) + '">Delete demo</button>'
+         : w.revokedAt ? '' : '<button class="btn sm danger" data-revoke-ws="' + esc(w.id) + '">Revoke</button>')
+      + '</span></div>';
+  });
+  h += '</div></div>';
+  return h;
+  function kv(k, v) { return '<div class="row"><span class="col" style="min-width:110px">' + k + '</span><div class="grow">' + v + '</div></div>'; }
+}
+
+function scrRenewals() {
+  var items = (D.renewals || []).filter(inCtx);
+  var waiting = items.filter(function (r) { return r.state === 'pending'; }).length;
+  var h = head('Renewals');
+  h += '<div class="panel"><h2>Requests <span class="right">' + waiting + ' waiting</span></h2><div class="rows">';
+  if (!items.length) h += emptyRow('No requests');
+  items.forEach(function (r) {
+    h += '<div class="row"><span class="col mono">' + esc(short(r.id, 8)) + '</span>'
+      + '<div class="grow"><div class="name">' + esc(r.workspaceName || wsName(r.workspaceId)) + '</div>'
+      + '<div class="sub">Requested ' + when(r.createdAt) + ' · asks ' + r.days + ' days'
+      + (r.decidedAt ? ' · decided ' + when(r.decidedAt) : '') + '</div></div>'
+      + statusTag(r.state)
+      + (r.state === 'pending'
+          ? '<span class="actions"><button class="btn sm primary" data-renew="approve:' + esc(r.id) + '"">Approve</button>'
+            + '<button class="btn sm danger" data-renew="decline:' + esc(r.id) + '">Decline</button></span>' : '')
+      + '</div>';
+  });
+  return h + '</div></div>';
+}
+
+function scrTokens() {
+  var toks = (D.tokens || []).filter(inCtx);
+  var h = head('Tokens');
+  h += '<div class="panel"><h2>Packets</h2><div class="rows">';
+  if (!toks.length) h += emptyRow('No tokens');
+  toks.forEach(function (t) {
+    h += '<div class="row"><span class="col mono" title="' + esc(t.tokenHash) + '">' + esc(short(t.tokenHash, 10)) + '</span>'
+      + '<div class="grow"><div class="name">' + esc(t.action) + ' <span class="faint" style="font-weight:500">· ' + esc(wsName(t.workspaceId)) + '</span></div>'
+      + '<div class="sub">' + esc(t.appId || 'no app') + (t.area ? ' · ' + esc(t.area) : '')
+      + ' · subject ' + esc(t.subjectId || '—') + ' · device ' + esc(short(t.deviceId || '—', 16)) + '</div></div>'
+      + '<span class="col">Issued ' + when(t.createdAt) + '<br><span class="small">Expires ' + when(t.expiresAt) + '</span></span>'
+      + statusTag(t.state)
+      + (t.state === 'issued' ? '<button class="btn sm danger" data-revoke-token="' + esc(t.tokenHash) + '">Revoke</button>' : '')
+      + '</div>';
+  });
+  return h + '</div></div>';
+}
+
+function scrRouting() {
+  var filters = ['All', 'Waiting', 'Authorised', 'Returned'];
+  function match(s) {
+    if (S.sigFilter === 'All') return true;
+    if (S.sigFilter === 'Waiting') return s.state === 'in_review'
+      || s.acks.some(function (a) { return a.ackState === 'pending' || a.ackState === 'failed'; });
+    if (S.sigFilter === 'Authorised') return s.state === 'authorised' || s.state === 'publish_authorised';
+    return s.state === 'returned_to_review' || s.state === 'rejected';
+  }
+  var items = (D.signals || []).filter(inCtx).filter(match);
+  var h = head('Signals');
+  h += '<div class="chips" role="group" aria-label="Filter signals">'
+    + filters.map(function (f) { return '<button class="chip' + (S.sigFilter === f ? ' on' : '') + '" data-sigfilter="' + f + '">' + f + '</button>'; }).join('')
+    + '</div>';
+  h += '<div class="panel"><h2>Signals</h2><div class="rows">';
+  if (!items.length) h += emptyRow('No signals');
+  items.forEach(function (s) {
+    var ackOk = s.acks.filter(function (a) { return a.ackState === 'acknowledged' || a.ackState === 'locked' || a.ackState === 'released'; }).length;
+    h += '<div class="row"><span class="col mono">' + esc(short(s.id, 8)) + '</span>'
+      + '<div class="grow"><div class="name">' + esc(s.type.replace(/_/g, ' '))
+      + ' <span class="faint" style="font-weight:500">· ' + esc(wsName(s.workspaceId)) + '</span></div>'
+      + '<div class="sub">' + (s.appId ? esc(s.appId) + ' · ' : '')
+      + (s.submissionId ? esc(s.submissionId) + ' · ' : '')
+      + (s.diffHash ? '<span class="mono">sha256:' + esc(short(s.diffHash, 12)) + '</span> · ' : '')
+      + when(s.createdAt) + (s.reason ? ' · ' + esc(s.reason) : '') + '</div></div>'
+      + '<span class="col">Ack <b>' + (s.acks.length ? ackOk + ' / ' + s.acks.length : '—') + '</b></span>'
+      + statusTag(s.state) + '</div>';
+  });
+  return h + '</div></div>';
+}
+
+function scrAlerts() {
+  var als = alertSignals().filter(inCtx);
+  var target = S.ws !== 'all' ? S.ws : (D.workspaces[0] && D.workspaces[0].id);
+  var em = target ? D.emergency[target] : null;
+  var h = head('Alerts');
+  h += '<div class="panel danger-zone"><div class="big-lock"><div class="grow">'
+    + '<div class="t">' + (em && em.locked ? 'Emergency lock is ON' : 'Emergency lock') + '</div>'
+    + '<div class="mut" style="margin-top:3px">'
+    + (!target ? 'No workspace'
+       : 'Workspace: <b style="color:var(--ink)">' + esc(wsName(target)) + '</b>'
+         + (em && em.locked ? ' · reason: ' + esc(em.reason || '—') + ' · since ' + when(em.updatedAt)
+            : ' · not locked'))
+    + '</div></div>'
+    + (target && em && em.locked ? '<button class="btn primary" id="emRelease" type="button">Release lock</button>' : '')
+    + '</div>';
+  if (em && em.acks && em.acks.length) {
+    h += '<div class="rows" style="margin-top:12px">' + em.acks.map(function (a) {
+      return '<div class="row"><span class="col mono">' + esc(a.serverId) + '</span>'
+        + '<div class="grow"><span class="sub">Acknowledgement</span></div>'
+        + statusTag(a.ackState) + '</div>'; }).join('') + '</div>';
+  } else if (target && em && em.locked) {
+    h += '<p class="mut small" style="margin:12px 0 0">No acknowledgements</p>';
+  }
+  h += '</div>';
+  h += '<div class="panel"><h2>Signals <span class="right">' + als.length + '</span></h2><div class="rows">';
+  if (!als.length) h += emptyRow('No alerts');
+  als.forEach(function (s) {
+    h += '<div class="row">' + dot(s.type === 'alert' ? 'bad' : s.type === 'emergency_lock' ? 'bad' : 'ok')
+      + '<span class="col mono">' + esc(short(s.id, 8)) + '</span>'
+      + '<div class="grow"><div class="name">' + esc(s.type.replace(/_/g, ' ')) + '</div>'
+      + '<div class="sub">' + esc(wsName(s.workspaceId)) + ' · ' + when(s.createdAt)
+      + (s.severity ? ' · severity ' + esc(s.severity) : '') + (s.reason ? ' · ' + esc(s.reason) : '') + '</div></div>'
+      + statusTag(s.state) + '</div>';
+  });
+  return h + '</div></div>';
+}
+
+function secPhase(phase) {
+  var m = String(phase || '').match(/^engine-(\d+)-of-(\d+)(?:-(\d+)m)?$/);
+  if (m) return 'External engines ' + m[1] + '/' + m[2] + (m[3] ? ' \u00b7 ' + m[3] + 'm' : '');
+  return String(phase || '').replace(/[-_]+/g, ' ');
+}
+function secTotal(c) {
+  return (c.totalIsMinimum ? 'at least ' : '') + c.totalChecks + ' checks counted';
+}
+function scrSecurity() {
+  var runs = (D.secRuns || []).filter(function (r) {
+    return S.ws === 'all' || r.workspaceId === S.ws; });
+  var h = head('Security Test', '<span class="pill">Deep only</span>');
+  var wsOpts = '<option value="">No workspace</option>' + D.workspaces.map(function (w) {
+    return '<option value="' + esc(w.id) + '"' + (S.secWs === w.id ? ' selected' : '') + '>'
+      + esc(w.name) + '</option>'; }).join('');
+  var ghWsOpts = '<option value="">No workspace</option>' + D.workspaces.map(function (w) {
+    return '<option value="' + esc(w.id) + '"' + (S.secGhWs === w.id ? ' selected' : '') + '>'
+      + esc(w.name) + '</option>'; }).join('');
+  h += '<div class="panel"><h2>Test a URL <span class="right">159 checks + 9 URL engines</span></h2>'
+    + '<div class="formgrid">'
+    + '<div class="field" style="margin:0"><label for="secUrl">URL</label>'
+    + '<input id="secUrl" type="url" placeholder="https://your-app.example.com" value="' + esc(S.secUrl) + '"></div>'
+    + '<div class="field" style="margin:0"><label for="secWs">Workspace</label>'
+    + '<select id="secWs">' + wsOpts + '</select></div></div>'
+    + '<label class="checkrow"><input id="secAuth" type="checkbox"' + (S.secAuth ? ' checked' : '')
+    + '> I own / am authorized to test this asset</label>'
+    + '<div class="actions"><button class="btn sm" id="secPresetMedusa" type="button"'
+    + ' data-secpreset="https://medusa-test.credestate.cloud"'
+    + ' title="https://medusa-test.credestate.cloud">Medusa</button>'
+    + '<button class="btn primary" id="secRun" type="button"'
+    + (S.secAuth && S.secUrl.trim() ? '' : ' disabled') + '>Run Deep test</button>'
+    + '<span class="mut small">Own site only</span></div>'
+    + '<div class="err" id="secErr"></div></div>';
+  h += '<div class="panel"><h2>Test GitHub code <span class="right">172 checks + 6 code engines</span></h2>'
+    + '<div class="formgrid">'
+    + '<div class="field" style="margin:0"><label for="secRepo">Repository</label>'
+    + '<input id="secRepo" type="text" placeholder="owner/name or github.com URL" value="' + esc(S.secRepo) + '"></div>'
+    + '<div class="field" style="margin:0"><label for="secGhWs">Workspace</label>'
+    + '<select id="secGhWs">' + ghWsOpts + '</select></div></div>'
+    + '<div class="field" style="margin:10px 0 0"><label for="secGhToken">GitHub token (private repo)</label>'
+    + '<input id="secGhToken" type="password" autocomplete="off" placeholder="Public repo: leave blank" value="' + esc(S.secGhToken) + '"></div>'
+    + '<label class="checkrow"><input id="secGhAuth" type="checkbox"' + (S.secGhAuth ? ' checked' : '')
+    + '> I own / am authorized to test this asset</label>'
+    + '<div class="actions"><button class="btn sm" id="secPresetMedusaRepo" type="button"'
+    + ' data-secrepopreset="Dork-Industry/pangoline-medusa-test"'
+    + ' title="Dork-Industry/pangoline-medusa-test">Medusa repo</button>'
+    + '<button class="btn primary" id="secGhRun" type="button"'
+    + (S.secGhAuth && S.secRepo.trim() ? '' : ' disabled') + '>Run Deep code test</button>'
+    + '<span class="mut small">Own repo only</span></div>'
+    + '<div class="err" id="secGhErr"></div></div>';
+  h += '<div class="panel"><h2>Runs <span class="right">Audit log '
+    + '<button class="btn sm" id="secExport" type="button">Export log (CSV)</button></span></h2>'
+    + '<div class="rows">';
+  if (!runs.length) h += emptyRow('No runs yet.');
+  runs.forEach(function (r) {
+    h += '<div class="row"><span class="col mono">' + esc(short(r.id, 14)) + '</span>'
+      + '<div class="grow"><div class="name">' + esc(r.target)
+      + ' <span class="faint" style="font-weight:500">\u00b7 ' + esc(r.targetType) + ' \u00b7 Deep'
+      + (r.workspaceId ? ' \u00b7 ' + esc(wsName(r.workspaceId)) : ' \u00b7 operator') + '</span></div>'
+      + '<div class="sub">' + when(r.createdAt)
+      + (r.actor && (r.actor.name || r.actor.id) ? ' \u00b7 by ' + esc(r.actor.name || r.actor.id)
+          + (r.actor.role ? ' (' + esc(r.actor.role) + ')' : '') : '')
+      + ' \u00b7 ' + r.progress.done + ' / ' + r.progress.total + ' rows'
+      + (r.phase && r.status === 'running' ? ' \u00b7 ' + esc(secPhase(r.phase)) : '')
+      + (r.error ? ' \u00b7 ' + esc(r.error) : '') + '</div></div>'
+      + '<span class="col"><b>' + secTotal(r.counts) + '</b><br><span class="small">Vulnerability found <b>'
+      + r.counts.vulnerability + '</b> \u00b7 Blocked <b>' + r.counts.blocked
+      + '</b> \u00b7 Inconclusive <b>' + r.counts.inconclusive + '</b> \u00b7 Manual <b>'
+      + r.counts.manual + '</b></span></span>'
+      + statusTag(r.status)
+      + '<span class="actions"><button class="btn sm" data-secrun="' + esc(r.id) + '" type="button">'
+      + (S.secRunId === r.id ? 'Hide' : 'Results') + '</button></span></div>';
+  });
+  h += '</div></div>';
+  if (D.secDetail && S.secRunId) {
+    var run = D.secDetail.run, c = run.counts;
+    h += '<div class="panel"><h2>Results \u2014 ' + esc(run.target) + '</h2>'
+      + '<p style="margin:0 0 10px"><b>' + secTotal(c) + '</b>'
+      + ' \u00b7 ' + c.builtInChecks + ' built-in + ' + c.engineChecksRun + ' engine'
+      + ' \u00b7 Vulnerability found <b>' + c.vulnerability + '</b>'
+      + ' \u00b7 Blocked <b>' + c.blocked + '</b>'
+      + ' \u00b7 Inconclusive <b>' + c.inconclusive + '</b>'
+      + ' \u00b7 Manual <b>' + c.manual + '</b></p>';
+    if (run.engineStats && run.engineStats.length) {
+      h += '<table class="engtable"><thead><tr><th>Engine</th><th>Run</th><th>Matched</th>'
+        + '<th>Blocked</th><th>Note</th></tr></thead><tbody>'
+        + run.engineStats.map(function (e) {
+            return '<tr><td>' + esc(e.label || e.engine) + '</td><td>'
+              + (e.run == null ? 'not counted' : e.run) + (e.partial ? ' (partial)' : '')
+              + '</td><td>' + (e.matched == null ? '\u2014' : e.matched)
+              + '</td><td>' + (e.blocked == null ? '\u2014' : e.blocked)
+              + '</td><td class="mut">' + esc(e.note || '') + '</td></tr>'; }).join('')
+        + '</tbody></table>';
+    }
+    h += '<div class="rows">';
+    if (!D.secDetail.results.length) h += emptyRow('Running\u2026');
+    D.secDetail.results.forEach(function (r) {
+      h += '<div class="row">' + statusTag(r.status)
+        + '<div class="grow"><div class="name">' + esc(r.title)
+        + ' <span class="faint" style="font-weight:500">\u00b7 ' + esc(r.category)
+        + ' \u00b7 severity ' + esc(r.severity) + '</span></div>'
+        + '<div class="sub">' + esc(r.evidence) + '</div>'
+        + (r.remediation ? '<div class="sub">Fix: ' + esc(r.remediation) + '</div>' : '')
+        + '</div></div>';
+    });
+    h += '</div></div>';
+  }
+  return h;
+}
+function scrAnchors() {
+  var items = (D.anchors || []).filter(inCtx);
+  var h = head('Anchors', '<button class="btn" id="exportAnchors" type="button">Export</button>');
+  h += '<div class="panel"><h2>Chain</h2><div class="rows">';
+  if (!items.length) h += emptyRow('No anchors');
+  items.forEach(function (a) {
+    h += '<div class="row"><span class="col mono" style="min-width:52px">#' + a.seq + '</span>'
+      + '<div class="grow"><div class="mono" title="' + esc(a.chainHead) + '">' + esc(short(a.chainHead, 40)) + '</div>'
+      + '<div class="sub">' + esc(wsName(a.workspaceId)) + ' · anchored ' + when(a.createdAt) + '</div></div>'
+      + statusTag('recorded') + '</div>';
+  });
+  return h + '</div></div>';
+}
+
+function scrSettings() {
+  var s = D.settings || {};
+  var h = head('Settings');
+  h += '<div class="panel"><h2>Security floors</h2><div class="rows">'
+    + (s.securityFloors || []).map(function (f) {
+        return '<div class="row">' + icon('lock', 15)
+          + '<div class="grow"><div class="name">' + esc(f.label) + '</div></div>'
+          + '<span class="pill">Locked</span></div>'; }).join('')
+    + '</div></div>';
+  function kv(k, v) { return '<div class="row"><span class="col" style="min-width:190px">' + k + '</span><div class="grow">' + v + '</div></div>'; }
+  h += '<div class="panel"><h2>Backend</h2><div class="rows">'
+    + kv('Mode', s.devLan ? 'DEV LAN' : s.devMode ? 'Dev' : 'Production')
+    + kv('Licence', s.testingFree ? 'Free during testing' : 'Enforced')
+    + kv('Retention', esc(s.retentionDays) + ' days')
+    + kv('Device signature', s.deviceSignatureRequired ? 'Required' : 'Off')
+    + kv('Rate limit', esc(s.rateLimitPerMinute) + ' / min')
+    + kv('Body limit', esc(s.bodyLimitBytes) + ' bytes')
+    + kv('Signer', s.signer ? esc(s.signer.alg) + ' (' + esc(s.signer.provider) + ')' : '—')
+    + kv('Signer public key', '<span class="mono">' + esc(s.signer ? s.signer.publicKey : '—') + '</span>')
+    + (s.guard ? kv('Pangoline guard', esc(s.guard.routeCoverage ? s.guard.routeCoverage.total : 0)
+        + ' routes · ' + esc(s.guard.behaviourMode) + ' · ' + esc(s.guard.locks ? s.guard.locks.length : 0) + ' lock(s)') : '')
+    + '</div></div>';
+  return h;
+}
+
+function scrHelp() {
+  function row(k, v) { return '<div class="row"><span class="col" style="min-width:150px">' + k + '</span><div class="grow">' + v + '</div></div>'; }
+  return head('Help')
+    + '<div class="panel"><div class="rows">'
+    + row('Backend', 'Licence, tokens, signals, anchors. No code stored.')
+    + row('Workspaces', 'Desktop registers automatically.')
+    + row('Licences', 'Renewal needs operator approval.')
+    + row('Tokens', 'One action, one device, 15 min max.')
+    + row('Emergency', 'Lock from Desktop. Release here or Desktop.')
+    + row('Security Test', 'Deep only. URL: 9 engines. Code: 6 engines. Runs in audit log.')
+    + row('Step-up', 'Password again for sensitive actions.')
+    + '</div></div>';
+}
+
+var VIEWS = { overview: scrOverview, workspaces: scrWorkspaces, renewals: scrRenewals,
+  tokens: scrTokens, routing: scrRouting, alerts: scrAlerts, security: scrSecurity,
+  anchors: scrAnchors, settings: scrSettings, help: scrHelp };
+var LOADERS = { overview: [loadSignals, loadTokens, loadRenewals, loadAnchors],
+  workspaces: [], renewals: [loadRenewals], tokens: [loadTokens],
+  routing: [loadSignals], alerts: [loadSignals], security: [loadSecurity],
+  anchors: [loadAnchors],
+  settings: [loadSettings], help: [] };
+
+async function render() {
+  renderSelectors(); renderNav();
+  $('wrap').innerHTML = '<p class="mut">Loading…</p>';
+  try {
+    await loadCore();
+    for (var i = 0; i < LOADERS[S.screen].length; i++) await LOADERS[S.screen][i]();
+    if (S.screen === 'alerts') {
+      var target = S.ws !== 'all' ? S.ws : (D.workspaces[0] && D.workspaces[0].id);
+      if (target) {
+        try { D.emergency[target] = (await api('/api/emergency-lock?workspaceId=' + encodeURIComponent(target))).emergency; }
+        catch (e) { D.emergency[target] = null; }
+      }
+    }
+    renderSelectors(); renderNav();
+    $('wrap').innerHTML = VIEWS[S.screen]();
+    bind();
+    if (S.screen === 'security' && (D.secRuns || []).some(function (r) { return r.status === 'running'; })) {
+      setTimeout(function () { if (S.screen === 'security' && token) render(); }, 2000);
+    }
+  } catch (e) {
+    if (token) $('wrap').innerHTML = '<div class="notice">' + esc(e.message) + '</div>';
+  }
+}
+
+function bind() {
+  document.querySelectorAll('[data-go]').forEach(function (b) { b.onclick = function () { go(b.dataset.go); }; });
+  document.querySelectorAll('[data-viewws]').forEach(function (b) {
+    b.onclick = function () { S.ws = b.dataset.viewws; go('routing'); }; });
+  document.querySelectorAll('[data-sigfilter]').forEach(function (b) {
+    b.onclick = function () { S.sigFilter = b.dataset.sigfilter; render(); }; });
+  document.querySelectorAll('[data-secrun]').forEach(function (b) {
+    b.onclick = function () {
+      S.secRunId = S.secRunId === b.dataset.secrun ? null : b.dataset.secrun;
+      render();
+    }; });
+
+  var secUrl = $('secUrl'), secAuth = $('secAuth'), secWs = $('secWs'), secRun = $('secRun');
+  if (secUrl && secAuth && secRun) {
+    var secGate = function () {
+      S.secUrl = secUrl.value; S.secAuth = secAuth.checked;
+      if (secWs) S.secWs = secWs.value;
+      secRun.disabled = !(S.secAuth && S.secUrl.trim());
+    };
+    secUrl.addEventListener('input', secGate);
+    secAuth.addEventListener('change', secGate);
+    var secPreset = $('secPresetMedusa');
+    if (secPreset) secPreset.onclick = function () {
+      secUrl.value = secPreset.dataset.secpreset; secGate(); secAuth.focus();
+    };
+    if (secWs) secWs.addEventListener('change', secGate);
+    secRun.onclick = async function () {
+      secGate();
+      if (secRun.disabled) return;
+      secRun.disabled = true; secRun.textContent = 'Starting\u2026';
+      $('secErr').textContent = '';
+      try {
+        var body = { targetType: 'url', url: S.secUrl.trim(), authorized: true,
+          profile: 'deep-deterministic' };
+        if (S.secWs) body.workspaceId = S.secWs;
+        var data = await api('/api/security-test/runs', { method: 'POST', body: body });
+        S.secRunId = data.run.id; S.secAuth = false;
+        toast('Deep test started');
+        render();
+      } catch (e) {
+        $('secErr').textContent = e.message;
+        secRun.textContent = 'Run Deep test'; secGate();
+      }
+    };
+  }
+  var secRepo = $('secRepo'), secGhAuth = $('secGhAuth'), secGhWs = $('secGhWs'),
+    secGhToken = $('secGhToken'), secGhRun = $('secGhRun');
+  if (secRepo && secGhAuth && secGhRun) {
+    var secGhGate = function () {
+      S.secRepo = secRepo.value; S.secGhAuth = secGhAuth.checked;
+      if (secGhWs) S.secGhWs = secGhWs.value;
+      if (secGhToken) S.secGhToken = secGhToken.value;
+      secGhRun.disabled = !(S.secGhAuth && S.secRepo.trim());
+    };
+    secRepo.addEventListener('input', secGhGate);
+    secGhAuth.addEventListener('change', secGhGate);
+    if (secGhToken) secGhToken.addEventListener('input', secGhGate);
+    if (secGhWs) secGhWs.addEventListener('change', secGhGate);
+    var secRepoPreset = $('secPresetMedusaRepo');
+    if (secRepoPreset) secRepoPreset.onclick = function () {
+      secRepo.value = secRepoPreset.dataset.secrepopreset; secGhGate(); secGhAuth.focus();
+    };
+    secGhRun.onclick = async function () {
+      secGhGate();
+      if (secGhRun.disabled) return;
+      secGhRun.disabled = true; secGhRun.textContent = 'Starting\u2026';
+      $('secGhErr').textContent = '';
+      try {
+        var body = { targetType: 'github', repo: S.secRepo.trim(), authorized: true,
+          profile: 'deep-deterministic' };
+        if (S.secGhToken.trim()) body.githubToken = S.secGhToken.trim();
+        if (S.secGhWs) body.workspaceId = S.secGhWs;
+        var data = await api('/api/security-test/runs', { method: 'POST', body: body });
+        S.secRunId = data.run.id; S.secGhAuth = false; S.secGhToken = '';
+        toast('Deep code test started');
+        render();
+      } catch (e) {
+        $('secGhErr').textContent = e.message;
+        secGhRun.textContent = 'Run Deep code test'; secGhGate();
+      }
+    };
+  }
+  var secExport = $('secExport');
+  if (secExport) secExport.onclick = async function () {
+    try {
+      var q = S.ws !== 'all' ? '?format=csv&workspaceId=' + encodeURIComponent(S.ws) : '?format=csv';
+      var res = await fetch('/api/security-test/runs/export' + q,
+        { headers: { authorization: 'Bearer ' + token } });
+      if (!res.ok) throw new Error('Export failed (' + res.status + ')');
+      var blob = await res.blob();
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = 'security-test-runs.csv'; a.click();
+      URL.revokeObjectURL(a.href);
+    } catch (e) { toast(e.message); }
+  };
+
+  var create = $('wsCreate');
+  if (create) create.onclick = async function () {
+    var name = $('wsName').value.trim();
+    if (!name) { $('wsResult').innerHTML = '<div class="err">Workspace name is required.</div>'; return; }
+    var step = await confirmWithPassword('Create workspace',
+      'Create workspace "' + name + '" on this backend?', 'workspace.create', 'Create workspace');
+    if (!step) return;
+    try {
+      var data = await api('/api/workspaces', { method:'POST', headers:{'x-step-up':step},
+        body:{ name:name, contactRef:$('wsContact').value.trim() || undefined,
+          licenceTier:$('wsTier').value, licenceDays:Number($('wsDays').value) || 365 } });
+      await loadCore(); renderSelectors(); renderNav();
+      $('wrap').innerHTML = VIEWS.workspaces(); bind();
+      $('wsResult').innerHTML = '<div class="keybox"><b>Workspace created: ' + esc(data.workspace.name) + '</b>'
+        + '<p class="mut small">Shown once. Operator only.</p>'
+        + '<div class="field"><label>Workspace ID</label><input class="mono" readonly value="' + esc(data.workspace.id) + '"></div>'
+        + '<div class="field"><label>Workspace key</label><input class="mono" readonly value="' + esc(data.apiKey) + '"></div></div>';
+      toast('Workspace "' + data.workspace.name + '" created');
+    } catch (e) { $('wsResult').innerHTML = '<div class="err">' + esc(e.message) + '</div>'; }
+  };
+  document.querySelectorAll('[data-revoke-ws]').forEach(function (b) {
+    b.onclick = async function () {
+      var id = b.dataset.revokeWs;
+      var step = await confirmWithPassword('Revoke workspace',
+        'Revoke "' + wsName(id) + '"? Its key stops working. This cannot be undone here.',
+        'workspace.revoke:' + id, 'Revoke workspace', true);
+      if (!step) return;
+      try { await api('/api/workspaces/' + encodeURIComponent(id) + '/revoke',
+        { method:'POST', headers:{'x-step-up':step}, body:{} });
+        toast('Workspace revoked'); render();
+      } catch (e) { toast(e.message); }
+    };
+  });
+  document.querySelectorAll('[data-delete-demo]').forEach(function (b) {
+    b.onclick = async function () {
+      var id = b.dataset.deleteDemo;
+      var step = await confirmWithPassword('Delete demo workspace',
+        'Delete the demo workspace "' + wsName(id) + '" and its demo data? Real workspaces are not touched.',
+        'workspace.delete-demo:' + id, 'Delete demo', true);
+      if (!step) return;
+      try { await api('/api/workspaces/' + encodeURIComponent(id) + '/delete-demo',
+        { method:'POST', headers:{'x-step-up':step}, body:{} });
+        if (S.ws === id) S.ws = 'all';
+        toast('Demo workspace deleted'); render();
+      } catch (e) { toast(e.message); }
+    };
+  });
+  document.querySelectorAll('[data-renew]').forEach(function (b) {
+    b.onclick = async function () {
+      var parts = b.dataset.renew.split(':'), approve = parts[0] === 'approve', id = parts.slice(1).join(':');
+      var step = await confirmWithPassword(approve ? 'Approve renewal' : 'Decline renewal',
+        (approve ? 'Approve' : 'Decline') + ' this licence renewal request?',
+        'licence.decide:' + id, approve ? 'Approve renewal' : 'Decline', !approve);
+      if (!step) return;
+      try { await api('/api/licence/decide', { method:'POST', headers:{'x-step-up':step},
+        body:{ id:id, approve:approve } });
+        toast(approve ? 'Renewal approved' : 'Renewal declined'); render();
+      } catch (e) { toast(e.message); }
+    };
+  });
+  document.querySelectorAll('[data-revoke-token]').forEach(function (b) {
+    b.onclick = async function () {
+      if (!await confirmPlain('Revoke token packet',
+        'Revoke this token packet? It can no longer be used.', 'Revoke token', true)) return;
+      try { await api('/api/tokens/' + encodeURIComponent(b.dataset.revokeToken) + '/revoke',
+        { method:'POST', body:{} });
+        toast('Token revoked'); render();
+      } catch (e) { toast(e.message); }
+    };
+  });
+  var rel = $('emRelease');
+  if (rel) rel.onclick = async function () {
+    var target = S.ws !== 'all' ? S.ws : (D.workspaces[0] && D.workspaces[0].id);
+    var step = await confirmWithPassword('Release emergency lock',
+      'Release the emergency lock for "' + wsName(target) + '"?',
+      'emergency.release:' + target, 'Release lock');
+    if (!step) return;
+    try { await api('/api/emergency-lock/release', { method:'POST', headers:{'x-step-up':step},
+      body:{ workspaceId:target, reason:'Released from Backend Admin' } });
+      toast('Emergency lock released'); render();
+    } catch (e) { toast(e.message); }
+  };
+  var exp = $('exportAnchors');
+  if (exp) exp.onclick = function () {
+    var blob = new Blob([JSON.stringify((D.anchors || []).filter(inCtx), null, 2)], {type:'application/json'});
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'pangoline-audit-anchors.json'; a.click();
+    URL.revokeObjectURL(a.href);
+  };
+}
+
+/* ---------- palette ---------- */
+function openPalette() {
+  $('palOverlay').classList.add('open');
+  $('palInput').value = ''; renderPalette('');
+  setTimeout(function () { $('palInput').focus(); }, 30);
+}
+function closePalette() { $('palOverlay').classList.remove('open'); }
+function renderPalette(q) {
+  q = (q || '').toLowerCase();
+  var items = [];
+  NAV.forEach(function (sec) { sec[1].forEach(function (it) {
+    if (!q || it[1].toLowerCase().indexOf(q) > -1) items.push(it); }); });
+  $('palList').innerHTML = items.length ? items.map(function (it) {
+    return '<button class="pal-item" data-pal="' + it[0] + '">' + icon(it[2]) + esc(it[1]) + '</button>';
+  }).join('') : '<div class="empty">No screen matches.</div>';
+  document.querySelectorAll('[data-pal]').forEach(function (b) {
+    b.onclick = function () { closePalette(); go(b.dataset.pal); }; });
+}
+$('cmdkBtn').onclick = openPalette;
+$('palInput').addEventListener('input', function () { renderPalette(this.value); });
+$('palOverlay').addEventListener('click', function (e) { if (e.target === this) closePalette(); });
+document.addEventListener('keydown', function (e) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
+  else if (e.key === 'Escape') { closePalette(); closeModal(); }
+});
+$('wsSel').addEventListener('change', function () { S.ws = this.value; render(); });
+$('screenSel').addEventListener('change', function () { go(this.value); });
+window.addEventListener('resize', function () { if (token) renderNav(); });
+
+/* ---------- auth ---------- */
+function signOut() {
+  token = ''; username = '';
+  sessionStorage.removeItem('backendAdminSession');
+  sessionStorage.removeItem('backendAdminUser');
+  $('app').style.display = 'none';
+  $('login').style.display = 'grid';
+}
+function enterApp() {
+  $('login').style.display = 'none';
+  $('app').style.display = 'grid';
+  $('ownerName').textContent = username || 'Operator';
+  $('ownerAvatar').textContent = (username || 'O').charAt(0).toUpperCase();
+  render();
+}
+$('loginForm').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  $('loginError').textContent = '';
+  try {
+    var res = await fetch('/api/admin/login', { method:'POST',
+      headers:{'content-type':'application/json'},
+      body: JSON.stringify({ username:$('loginUser').value.trim(), password:$('loginPass').value }) });
+    var data = await res.json().catch(function () { return {}; });
+    if (!res.ok) throw new Error((data.error && data.error.message) || 'Sign-in failed');
+    token = data.sessionToken; username = data.username;
+    sessionStorage.setItem('backendAdminSession', token);
+    sessionStorage.setItem('backendAdminUser', username);
+    $('loginPass').value = '';
+    enterApp();
+  } catch (err) { $('loginError').textContent = err.message; }
+});
+$('logoutBtn').onclick = signOut;
+if (token) enterApp();
+</script>
+</body>
+</html>
