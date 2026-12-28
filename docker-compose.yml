@@ -1,0 +1,42 @@
+services:
+  backend:
+    build: .
+    # Loopback only: put a TLS-terminating reverse proxy in front
+    # (deploy/nginx.conf.example). Never publish 8787 publicly.
+    ports:
+      - "127.0.0.1:8787:8787"
+    # Secrets come from .env (copy .env.example and fill it in).
+    # Compose fails without the file; the backend fails closed on
+    # missing, short, or known-default secrets. No defaults here.
+    env_file:
+      - .env
+    environment:
+      # Explicit, conscious choices; .env may override testing-free.
+      PANGOLINE_TESTING_FREE: "${PANGOLINE_TESTING_FREE:-0}"
+      PANGOLINE_SEED_DEMO: "0"
+      # Security Test engines are baked into the image under
+      # /opt/pentest (see Dockerfile / THIRD-PARTY-NOTICES.md); the
+      # PANGOLINE_*_BIN paths are set in the image and do not need
+      # repeating here. Override them in .env only to point at a
+      # different, operator-installed binary.
+    volumes:
+      - backend-data:/data
+    # Sized for the backend plus one Security Test run driving the
+    # bundled external engines (Nuclei/ZAP are the heavy ones;
+    # engines run one at a time, rate- and time-capped).
+    mem_limit: 2g
+    cpus: 1.5
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      # Engine scratch space (per-run HOME/work dirs, ZAP/Nuclei
+      # caches). Sized so a run cannot fill the host disk; the
+      # image root filesystem itself stays read-only.
+      - /tmp:size=512m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  backend-data:
