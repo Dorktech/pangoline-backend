@@ -1,0 +1,15 @@
+[Unit]
+Description=Pangoline backend whole-data-dir encrypted backup
+After=network.target
+
+[Service]
+Type=oneshot
+# Passphrase in a root-only environment file, separate from backups:
+#   PANGOLINE_BACKUP_PASSPHRASE=...
+EnvironmentFile=/etc/pangoline/backup.env
+ExecStart=/bin/sh -c 'node /opt/pangoline-backend/scripts/backup.js --data-dir /var/lib/pangoline/data --out "/var/backups/pangoline/pangoline-$(date +%%F).tar.gz.enc"'
+User=pangoline
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/pangoline /var/lib/pangoline/data
