@@ -4713,6 +4713,13 @@ const NIKTO_INFORMATIONAL_LINE = new RegExp([
   '^SSL Info:', '^Platform:', '^No CGI Directories\\b',
   '^Scan terminated:', '^\\d+\\s+host\\(s\\) tested',
   '^\\d+\\s+item\\(s\\) reported',
+  // Maxtime stop is a partial-scan marker, not a finding: nikto
+  // prints it after its own "0 items reported" verdict when the
+  // 200s cap is reached (full Gitea rerun 2026-12-30). Partial
+  // status is derived separately from this line; counting it
+  // invents a medium finding. Reported-items safety above
+  // still wins if nikto reported real items.
+  '^ERROR: Host maximum execution time',
 ].join('|'), 'i');
 function parseNiktoOutput(out) {
   const text = String(out || '');

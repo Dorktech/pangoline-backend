@@ -2896,6 +2896,7 @@ test('nikto parser: informational summary lines are not findings, real items sti
     '+ Scan terminated: 0 errors and 0 items reported on the remote host',
     '+ End Time:           2026-12-30 08:40:34 (GMT0) (121 seconds)',
     '+ 1 host(s) tested',
+    '+ ERROR: Host maximum execution time of 200 seconds reached',
   ].join('\n');
   const cleanParsed = parseNiktoOutput(clean);
   assert.equal(cleanParsed.matched, 0,
