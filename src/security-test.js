@@ -4697,6 +4697,47 @@ function parseZapReport(text) {
   return { findings, rawCount, duplicates: rawCount - findings.length };
 }
 
+// Nikto text output: "+ ..." lines mix real findings with
+// informational/summary lines. Nikto's own verdict is the
+// "Scan terminated: N errors and M items reported" line; a
+// clean scan still prints SSL Info / Platform / No CGI
+// Directories / Scan terminated / host(s) tested lines, and
+// counting those as items invents a finding nikto did not
+// report. Exclude only the named informational/summary shapes;
+// every other "+ " line stays a finding. If nikto reports more
+// items than the parsed finding lines, the larger number wins
+// so a parser gap can never hide a reported item.
+const NIKTO_INFORMATIONAL_LINE = new RegExp([
+  '^Server:', '^Target\\b', '^Start Time:', '^End Time:',
+  'requests:', 'error\\(s\\)', 'items checked',
+  '^SSL Info:', '^Platform:', '^No CGI Directories\\b',
+  '^Scan terminated:', '^\\d+\\s+host\\(s\\) tested',
+  '^\\d+\\s+item\\(s\\) reported',
+].join('|'), 'i');
+function parseNiktoOutput(out) {
+  const text = String(out || '');
+  const findingLines = text.split('\n')
+    .filter((l) => /^\+\s/.test(l))
+    .map((l) => l.replace(/^\+\s+/, ''))
+    .filter((l) => !NIKTO_INFORMATIONAL_LINE.test(l));
+  const itemsMatch = text.match(/(\d[\d,]*)\s+items checked/i)
+    || text.match(/items checked\s*:\s*(\d[\d,]*)/i);
+  const itemsChecked = itemsMatch
+    ? Number(itemsMatch[1].replace(/,/g, '')) : null;
+  const reportedMatch = text.match(
+    /Scan terminated:[^\n]*?(\d[\d,]*)\s+items?\s+reported/i)
+    || text.match(/(\d[\d,]*)\s+item\(s\)\s+reported/i);
+  const reportedItems = reportedMatch
+    ? Number(reportedMatch[1].replace(/,/g, '')) : null;
+  const matched = Math.max(findingLines.length,
+    reportedItems == null ? 0 : reportedItems);
+  const sample = findingLines.slice(0, 5).map((l) => {
+    const m = l.match(/(\/[A-Za-z0-9._/-]*)/);
+    return m ? m[1].slice(0, 60) : 'header/config note';
+  });
+  return { findingLines, itemsChecked, reportedItems, matched, sample };
+}
+
 // Tags the Nuclei runner always excludes (-etags). Templates
 // carrying any of them are in the tree but never run, so they
 // are subtracted from the run count.
@@ -5463,35 +5504,30 @@ async function runExternalEngines(ctx) {
         '-Display', 'S',
       ], timeoutMs);
       const out = `${stdout}\n${stderr}`;
-      const findingLines = out.split('\n')
-        .filter((l) => /^\+\s/.test(l) && !/(Server:|Target|Start Time|End Time|requests:|error\(s\)|items checked)/i.test(l));
+      const { findingLines, itemsChecked, matched, sample } =
+        parseNiktoOutput(out);
       if (!out.trim()) {
         return ['inconclusive', `engine:nikto produced no output${timedOut(error) ? ' (timed out)' : ''}`,
           makeEngineStats('nikto', { ran: true, partial: timedOut(error),
             note: 'no output; item count not exposed, not counted' })];
       }
       // Evidence carries counts + first path-like tokens only.
-      const sample = findingLines.slice(0, 5).map((l) => {
-        const m = l.match(/(\/[A-Za-z0-9._/-]*)/);
-        return m ? m[1].slice(0, 60) : 'header/config note';
-      });
       // Nikto's own summary ("N items checked: ...") is the run
       // count when present. A timed-out / maxtime-stopped scan is
       // partial: the parsed count is counted, blocked is not
       // claimed. No summary line = count not exposed, not counted.
-      const itemsMatch = out.match(/(\d[\d,]*)\s+items checked/i)
-        || out.match(/items checked\s*:\s*(\d[\d,]*)/i);
-      const itemsChecked = itemsMatch
-        ? Number(itemsMatch[1].replace(/,/g, '')) : null;
+      // Informational/summary "+ " lines are not findings (see
+      // parseNiktoOutput); matched never drops below nikto's own
+      // reported item count.
       const niktoPartial = timedOut(error)
         || /maximum execution time|maxtime.*reached/i.test(out);
-      return [findingLines.length ? 'finding' : timedOut(error) ? 'inconclusive' : 'blocked',
+      return [matched ? 'finding' : timedOut(error) ? 'inconclusive' : 'blocked',
         `engine:nikto ran (separate GPL process, tuning 123bde, maxtime ${maxTimeSec}s): `
         + `${itemsChecked == null ? 'items checked not exposed' : `${itemsChecked} items checked`}, `
-        + `${findingLines.length} item(s)${sample.length ? `, e.g. ${sample.join(', ')}` : ''}${timedOut(error) ? ' (timed out, partial — summary inconclusive unless items above)' : ''}`,
+        + `${matched} item(s)${sample.length ? `, e.g. ${sample.join(', ')}` : ''}${timedOut(error) ? ' (timed out, partial — summary inconclusive unless items above)' : ''}`,
         makeEngineStats('nikto', {
-          ran: true, run: itemsChecked, matched: findingLines.length,
-          blocked: niktoPartial ? null : blockedOf(itemsChecked, findingLines.length),
+          ran: true, run: itemsChecked, matched,
+          blocked: niktoPartial ? null : blockedOf(itemsChecked, matched),
           partial: niktoPartial, counted: itemsChecked != null,
           note: itemsChecked == null
             ? 'item count not exposed by nikto output, not counted'
@@ -7154,7 +7190,7 @@ module.exports = {
   detectDanglingCname, checkSubdomainTakeover,
   ENGINE_TIMEOUTS_MS, ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS,
   ENGINE_FINDING_ROW_CAP,
-  FFUF_WORDLIST, parseNucleiOutput, parseZapReport, parseNmapXml,
+  FFUF_WORDLIST, parseNucleiOutput, parseZapReport, parseNiktoOutput, parseNmapXml,
   parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
   countNucleiTemplatesFiltered, EXTERNAL_ENGINES,
   normalizeEngineFindingKey, resolveNucleiTemplates, countTemplateFiles,

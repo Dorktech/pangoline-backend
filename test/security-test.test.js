@@ -17,7 +17,7 @@ const {
   DEEP_EXTRA_CHECK_COUNT, LIMITS, ENGINE_TIMEOUTS_MS,
   ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS, ENGINE_FINDING_ROW_CAP,
   FFUF_WORDLIST,
-  parseNucleiOutput, parseZapReport, normalizeEngineFindingKey,
+  parseNucleiOutput, parseZapReport, parseNiktoOutput, normalizeEngineFindingKey,
   resolveNucleiTemplates, countTemplateFiles, countNucleiTemplates,
   countsOf, buildMarkdownReport, runUrlSecurityTest, parseNmapXml,
   parseSqlmapDetail, buildZapPlan, normalizeEngineOptions,
@@ -2881,4 +2881,51 @@ test('backend GitHub code scan: operator repo fetch, private token never stored'
       githubToken: 'fixture-gh-token' },
   });
   assert.equal(refused.status, 403, JSON.stringify(refused.data));
+});
+
+test('nikto parser: informational summary lines are not findings, real items still count', () => {
+  const clean = [
+    '+ Target IP:          127.0.0.1',
+    '+ Target Hostname:    127.0.0.1',
+    '+ Target Port:        3201',
+    '+ SSL Info:           Subject:  /CN=127.0.0.1',
+    '+ Platform:           Windows',
+    '+ Start Time:         2026-12-30 08:38:33 (GMT0)',
+    '+ Server: No banner retrieved',
+    "+ No CGI Directories found (use '-C all' to force check all possible dirs). CGI tests skipped.",
+    '+ Scan terminated: 0 errors and 0 items reported on the remote host',
+    '+ End Time:           2026-12-30 08:40:34 (GMT0) (121 seconds)',
+    '+ 1 host(s) tested',
+  ].join('\n');
+  const cleanParsed = parseNiktoOutput(clean);
+  assert.equal(cleanParsed.matched, 0,
+    'nikto 0-items verdict must not become a finding');
+  assert.deepEqual(cleanParsed.findingLines, []);
+  assert.equal(cleanParsed.reportedItems, 0);
+  // A blocked (not finding) medium-severity nikto summary row
+  // must not create a medium finding in the headline counts.
+  const counts = countsOf([{
+    checkId: 'engine:nikto', category: 'c', title: 'nikto',
+    status: cleanParsed.matched ? 'finding' : 'blocked',
+    severity: 'medium', level: 'engine', evidence: 'e',
+    remediation: '', engineStats: null,
+  }]);
+  assert.equal(counts.finding, 0);
+  assert.equal(counts.blocked, 1);
+
+  const dirty = clean.replace('0 items reported', '2 items reported')
+    + '\n+ /admin/: Admin login page/section found.'
+    + '\n+ The anti-clickjacking X-Frame-Options header is not present.';
+  const dirtyParsed = parseNiktoOutput(dirty);
+  assert.equal(dirtyParsed.matched, 2, 'real nikto items still count');
+  assert.equal(dirtyParsed.findingLines.length, 2);
+  assert.match(dirtyParsed.findingLines[0], /\/admin\//);
+  assert.match(dirtyParsed.findingLines[1], /X-Frame-Options/);
+
+  // Parser gap safety: if nikto reports more items than the
+  // parsed finding lines, the reported number wins, so a
+  // filtered line can never hide a reported item.
+  const gap = parseNiktoOutput(
+    clean.replace('0 items reported', '3 items reported'));
+  assert.equal(gap.matched, 3);
 });
