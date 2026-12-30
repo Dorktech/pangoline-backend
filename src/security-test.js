@@ -1413,6 +1413,183 @@ const isSoft404 = (res, ctx) => res.status === 200 && ctx.notFound.status === 20
   && bodyHash(res) === ctx.notFoundHash;
 const pathOf = (u) => { try { return new URL(u).pathname; } catch { return String(u).slice(0, 80); } };
 
+// ---------- false-positive guards (differential evidence) ----------
+// A 200, a familiar word, or a login form is not evidence by
+// itself: SPA catch-alls answer 200 for every path, homepages
+// legitimately mention debug/config/environment, every app has a
+// login page, and WAF/rate-limit block pages can contain error
+// words. The probes below therefore require differential
+// evidence against a baseline and a control request, and treat
+// 429/block responses as "not exercised", never as a verdict.
+const BLOCK_PAGE_MARKER = /too many requests|rate[ -]?limit|slow down|attention required|checking your browser|just a moment|access denied|request blocked|blocked by|web application firewall|mod_?security|incapsula|sucuri|are you a robot|bot detection|verify you are human/i;
+/** True for 429 and WAF/challenge block pages (403/503 shape). */
+function isBlockResponse(res) {
+  if (!res || !res.status) return false;
+  if (res.status === 429) return true;
+  if (![403, 503].includes(res.status)) return false;
+  return BLOCK_PAGE_MARKER.test(res.text || '')
+    || Boolean(header(res, 'retry-after'));
+}
+/**
+ * Body normalised for differential comparison: case/whitespace
+ * folded, volatile values (CSRF/nonce tokens, long hex, dates,
+ * bare numbers such as counters/timestamps) stripped, so a page
+ * that merely re-rendered compares equal to itself.
+ */
+function normalizeBodyForDiff(text) {
+  return String(text || '').toLowerCase()
+    .replace(/(csrf|xsrf|nonce|authenticity_token|_token)(["'\s:=]+)[a-z0-9._+/=-]+/g, '$1')
+    .replace(/\b[0-9a-f]{16,}\b/g, ' ')
+    .replace(/\b\d{4}-\d{2}-\d{2}([t ]\d{2}:\d{2}(:\d{2})?)?\b/g, ' ')
+    .replace(/\b\d+\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+const diffTokens = (text) => new Set(
+  normalizeBodyForDiff(text).split(/[^a-z0-9]+/).filter((w) => w.length > 1));
+/** Jaccard similarity of normalised token sets, 0..1. */
+function bodySimilarity(a, b) {
+  const ta = diffTokens(a);
+  const tb = diffTokens(b);
+  if (!ta.size && !tb.size) return 1;
+  if (!ta.size || !tb.size) return 0;
+  let shared = 0;
+  for (const token of ta) if (tb.has(token)) shared += 1;
+  return shared / (ta.size + tb.size - shared);
+}
+// Strong debug-unlock markers only. Bare "debug", "config" or
+// "environment" are ordinary page words and never count alone.
+const HIDDEN_PARAM_MARKERS = Object.freeze([
+  ['stack trace', /stack trace|traceback \(most recent call last\)/i],
+  ['phpinfo output', /phpinfo\(\)/i],
+  ['debug toolbar/profiler', /debug toolbar|django debug toolbar|laravel ignition|whoops!|symfony profiler|debugbar/i],
+  ['environment dump', /environment variables|process\.env|\$_env\b|environment dump/i],
+  ['admin dashboard', /admin(?:istration)? dashboard/i],
+  ['debug mode enabled', /debug mode (?:is )?(?:enabled|on|true)|"debug"\s*:\s*true|debug\s*[:=]\s*true/i],
+  ['query log', /sql quer(?:y|ies) (?:log|executed)|query log/i],
+  ['config dump', /"config"\s*:\s*\{|configuration dump|config dump/i],
+]);
+const hiddenParamMarkers = (text) => HIDDEN_PARAM_MARKERS
+  .filter(([, re]) => re.test(text || '')).map(([label]) => label);
+/**
+ * Differential verdict for one hidden-parameter probe. Candidate
+ * only when the probe is a non-block 200 carrying a strong marker
+ * that is absent from BOTH the no-parameter baseline and an
+ * unknown-parameter control, and its normalised body actually
+ * differs from both. The caller still re-probes a candidate and
+ * re-checks a fresh control before calling it a finding, so
+ * rotating content cannot manufacture an unlock.
+ */
+function assessHiddenParamProbe({ baseline, control, probe } = {}) {
+  const none = (reason, extra = {}) => ({
+    candidate: false, markers: [], reason, ...extra,
+  });
+  if (!probe || !probe.status) return none('no response');
+  if (isBlockResponse(probe)) return none(`rate-limit/block response (${probe.status}) ignored`);
+  if (probe.status !== 200) return none(`status ${probe.status}, not an unlock`);
+  if (!baseline || !baseline.status || !control || !control.status) {
+    return none('baseline/control did not answer; differential undecidable',
+      { undecidable: true });
+  }
+  if (isBlockResponse(baseline) || isBlockResponse(control)) {
+    return none('baseline/control rate-limited/blocked; differential undecidable',
+      { undecidable: true });
+  }
+  const known = new Set([
+    ...hiddenParamMarkers(baseline.text), ...hiddenParamMarkers(control.text),
+  ]);
+  const markers = hiddenParamMarkers(probe.text).filter((m) => !known.has(m));
+  const similarityBaseline = bodySimilarity(probe.text, baseline.text);
+  const similarityControl = bodySimilarity(probe.text, control.text);
+  const differs = normalizeBodyForDiff(probe.text)
+      !== normalizeBodyForDiff(baseline.text)
+    && normalizeBodyForDiff(probe.text)
+      !== normalizeBodyForDiff(control.text);
+  if (!markers.length) {
+    return none('no strong debug marker absent from baseline+control',
+      { similarityBaseline, similarityControl });
+  }
+  if (!differs) {
+    return none('body identical to baseline/control after normalisation',
+      { similarityBaseline, similarityControl });
+  }
+  return {
+    candidate: true, markers, similarityBaseline, similarityControl,
+    reason: `new marker(s) ${markers.join(', ')} absent from baseline+control; `
+      + `similarity vs baseline ${similarityBaseline.toFixed(2)}, `
+      + `vs control ${similarityControl.toFixed(2)}`,
+  };
+}
+// Known default-credential panels, fingerprinted by product name
+// in the body. A generic login page (wp-login, /user/login,
+// /administrator, an SSO/proxy form at a panel path) is not a
+// panel surface and never a finding by itself; no default login
+// is attempted, so a finding requires a distinct fingerprinted
+// panel surface, and evidence says defaults were not proven.
+const PANEL_FINGERPRINTS = Object.freeze([
+  ['phpMyAdmin', /phpmyadmin/i],
+  ['Adminer', /\badminer\b/i],
+  ['Grafana', /\bgrafana\b/i],
+  ['Kibana', /\bkibana\b/i],
+  ['Jenkins', /\bjenkins\b/i],
+  ['Portainer', /\bportainer\b/i],
+  ['pgAdmin', /pgadmin/i],
+  ['mongo-express', /mongo-express/i],
+  ['redis-commander', /redis-commander/i],
+]);
+const GENERIC_LOGIN_PATHS = new Set(['/wp-login.php', '/user/login', '/administrator']);
+const panelFingerprint = (text) => {
+  const hit = PANEL_FINGERPRINTS.find(([, re]) => re.test(text || ''));
+  return hit ? hit[0] : null;
+};
+/**
+ * Classify one panel-path response. kind: distinct-panel (only
+ * finding-grade), generic-login, gated (401/403/login redirect),
+ * absent (404/410), ambiguous (200/redirect/other that cannot be
+ * distinguished from a catch-all, SPA shell or generic auth
+ * page), blocked-response (429/WAF), undecidable (no response).
+ * `catchAll` is the random-path response: a fingerprinted body
+ * that is materially the catch-all page is ambiguous, not a
+ * distinct panel.
+ */
+function assessPanelSurface({ path: panelPath, res, catchAll } = {}) {
+  if (!res || !res.status) return { kind: 'undecidable', panel: null };
+  if (isBlockResponse(res)) return { kind: 'blocked-response', panel: null };
+  if ([401, 403].includes(res.status)) return { kind: 'gated', panel: null };
+  if ([404, 410].includes(res.status)) return { kind: 'absent', panel: null };
+  if ([301, 302, 303, 307, 308].includes(res.status)) {
+    const loc = header(res, 'location');
+    return /(login|signin|sign-in|auth|sso|oauth)/i.test(loc)
+      ? { kind: 'gated', panel: null }
+      : { kind: 'ambiguous', panel: null };
+  }
+  if (res.status !== 200) return { kind: 'ambiguous', panel: null };
+  const panel = panelFingerprint(res.text);
+  if (!panel) {
+    return GENERIC_LOGIN_PATHS.has(panelPath)
+      ? { kind: 'generic-login', panel: null }
+      : { kind: 'ambiguous', panel: null };
+  }
+  // A product name mentioned in body copy (marketing/docs page
+  // that happens to sit at a panel path) is not a panel surface:
+  // require panel context — the name in the title, a password
+  // field, or the name next to login/sign-in wording.
+  const body = res.text || '';
+  const panelRe = PANEL_FINGERPRINTS.find(([name]) => name === panel)[1];
+  const title = (/<title[^>]*>([^<]*)<\/title>/i.exec(body) || [])[1] || '';
+  const strongContext = panelRe.test(title)
+    || /type=["']password["']/i.test(body)
+    || new RegExp(`${panelRe.source}[^<]{0,80}(login|sign[ -]?in)`, 'i').test(body)
+    || new RegExp(`(login|sign[ -]?in)[^<]{0,80}${panelRe.source}`, 'i').test(body);
+  if (!strongContext) return { kind: 'ambiguous', panel };
+  if (catchAll && catchAll.status === 200) {
+    const similarity = bodySimilarity(res.text, catchAll.text);
+    if (similarity >= 0.95) return { kind: 'ambiguous', panel, similarity };
+    return { kind: 'distinct-panel', panel, similarity };
+  }
+  return { kind: 'distinct-panel', panel, similarity: null };
+}
+
 function extractSurface(html, pageUrl) {
   const links = [];
   const externalScripts = [];
@@ -1589,7 +1766,13 @@ async function deepDiscovery(ctx) {
   surface.objectUrls = [...new Map(surface.objectUrls.map((u) => [u.toString(), u])).values()]
     .slice(0, 6);
   // Login surface from forms/links.
-  surface.loginForm = surface.forms.find((f) => f.inputs.some((i) => i.type === 'password')) || null;
+  // Prefer a real login/sign-in form: the first password form on a
+  // site is often sign-up/register, and calling that the login form
+  // produced false login-CSRF/session findings.
+  const passwordForms = surface.forms.filter((f) => f.inputs.some((i) => i.type === 'password'));
+  surface.loginForm = passwordForms.find((f) => /(login|signin|sign-in)/i.test(f.action.pathname))
+    || passwordForms.find((f) => !/(sign_up|signup|register|forgot|reset)/i.test(f.action.pathname))
+    || null;
   const loginLink = [...surface.pages.keys()].find((u) => /(login|signin|sign-in)/i.test(pathOf(u)));
   surface.loginPage = surface.loginForm ? surface.loginForm.page
     : loginLink ? new URL(loginLink) : null;
@@ -1600,7 +1783,9 @@ async function deepDiscovery(ctx) {
   }
   if (!surface.loginForm && surface.loginRes && surface.loginRes.status === 200) {
     const found = extractSurface(surface.loginRes.text, surface.loginPage);
-    surface.loginForm = found.forms.find((f) => f.inputs.some((i) => i.type === 'password')) || null;
+    const foundPw = found.forms.filter((f) => f.inputs.some((i) => i.type === 'password'));
+    surface.loginForm = foundPw.find((f) => /(login|signin|sign-in)/i.test(f.action.pathname))
+      || foundPw.find((f) => !/(sign_up|signup|register|forgot|reset)/i.test(f.action.pathname)) || null;
     surface.forms.push(...found.forms.filter((f) => !surface.forms.includes(f)));
   }
 
@@ -1883,13 +2068,14 @@ async function deepBackdoor(ctx) {
   const { prober, at, deep, surface, concurrency, finalUrl } = ctx;
   const shellSig = /(uid=\d+\(|gid=\d+\(|webshell|wso shell|c99shell|r57shell|alfa shell|b374k|filesman|command execution|eval\(.*base64|phpinfo\(\)|system\(.*\$_(GET|POST|REQUEST))/i;
   const probePaths = async (paths) => {
-    const hits=[]; const seen=[];
+    const hits=[]; const seen=[]; const all=[];
     await pool(paths, concurrency, async (path)=>{
       const res=await prober.probe(at(path));
       seen.push(`${path} -> ${res.status||res.error}`);
+      all.push({path,res});
       if(res.status===200 && !isSoft404(res,ctx)) hits.push({path,res});
     });
-    return {hits,seen:seen.sort()};
+    return {hits,seen:seen.sort(),all};
   };
   const verdict=(id,hits,seen,what)=>{
     deep(id, hits.length?'finding':'blocked',
@@ -1915,9 +2101,46 @@ async function deepBackdoor(ctx) {
   const adminData=adminApi.hits.filter(h=>/(\{|\[)/.test(h.res.text||'') && !/login|password/i.test(h.res.text||''));
   verdict('deep:backdoor-unauth-admin-api',adminData,adminApi.seen,'unauthenticated admin API');
   const panels=await probePaths(['/phpmyadmin','/phpmyadmin/','/pma','/adminer.php','/adminer','/grafana','/kibana','/jenkins','/portainer','/pgadmin','/mongo-express','/redis-commander','/wp-login.php','/administrator','/user/login']);
-  const panelHits=panels.hits.filter(h=>/(phpmyadmin|adminer|grafana|kibana|jenkins|portainer|pgadmin|login|password)/i.test(h.res.text||''));
-  deep('deep:backdoor-default-creds-surface',panelHits.length?'finding':'blocked',
-    `default-credential panel surface (no login attempted, no brute force): ${panels.seen.length} path(s); `+(panelHits.length?`public panel/login surface at ${panelHits.map(h=>h.path).join(', ')} — defaults/MFA must be verified manually`:'no known panel surface answered 200'));
+  // Finding only for a distinct, fingerprinted panel surface
+  // (assessPanelSurface): a generic login page, an SPA catch-all
+  // shell, or an indistinguishable auth page at a panel path is
+  // not a default-credential finding, and no default login is
+  // attempted or claimed. Ambiguous panel-shaped answers are
+  // inconclusive, never silently blocked or finding.
+  const panelVerdicts=[];
+  for (const {path,res} of panels.all) {
+    let verdict=assessPanelSurface({path,res,catchAll:ctx.notFound});
+    let label=path;
+    // One same-origin redirect hop for panel paths (e.g.
+    // /grafana -> /grafana/login): assess the landed surface,
+    // not the redirect. Login/SSO redirects stay gated.
+    if (verdict.kind==='ambiguous' && [301,302,303,307,308].includes(res.status)
+      && !GENERIC_LOGIN_PATHS.has(path)) {
+      try {
+        const loc=new URL(header(res,'location'), finalUrl);
+        if (loc.origin===finalUrl.origin) {
+          const landed=await prober.probe(loc);
+          verdict=assessPanelSurface({path:loc.pathname,res:landed,catchAll:ctx.notFound});
+          label=`${path} -> ${loc.pathname} (${landed.status||landed.error})`;
+        }
+      } catch { /* unparseable Location: stays ambiguous */ }
+    }
+    panelVerdicts.push({path,label,res,verdict});
+  }
+  const distinctPanels=panelVerdicts.filter(v=>v.verdict.kind==='distinct-panel');
+  const ambiguousPanels=panelVerdicts.filter(v=>['ambiguous','blocked-response','undecidable'].includes(v.verdict.kind));
+  const genericLogins=panelVerdicts.filter(v=>v.verdict.kind==='generic-login');
+  const gatedPanels=panelVerdicts.filter(v=>v.verdict.kind==='gated');
+  deep('deep:backdoor-default-creds-surface',
+    distinctPanels.length?'finding':ambiguousPanels.length?'inconclusive':'blocked',
+    `default-credential panel surface (no login attempted, no brute force, default credentials NOT proven): ${panels.seen.length} path(s) probed; `
+    +(distinctPanels.length
+      ? `VULNERABILITY: distinct fingerprinted panel surface public at ${distinctPanels.slice(0,6).map(v=>`${v.label} (${v.verdict.panel}${v.verdict.similarity==null?', catch-all control not 200':`, similarity vs catch-all ${v.verdict.similarity.toFixed(2)}`})`).join(', ')} — remove/network-restrict it and verify defaults/MFA manually${distinctPanels.length>6?` (+${distinctPanels.length-6} more)`:''}`
+      : ambiguousPanels.length
+        ? `no distinct panel proven; ambiguous panel-shaped answer(s) at ${ambiguousPanels.slice(0,6).map(v=>`${v.label} -> ${v.res.status||v.res.error} (${v.verdict.kind}${v.verdict.panel?`, mentions ${v.verdict.panel} but indistinguishable from catch-all/auth page`:''})`).join(', ')} — a 200/login form alone is not a finding, surface distinction not established${ambiguousPanels.length>6?` (+${ambiguousPanels.length-6} more)`:''}`
+        : 'no distinct panel surface public')
+    +(genericLogins.length?`; generic login page(s) at ${genericLogins.map(v=>v.path).join(', ')} observed — a login page alone is not a default-credential finding`:'')
+    +(gatedPanels.length?`; auth-gated panel path(s): ${gatedPanels.map(v=>v.path).join(', ')}`:''));
   const cron=await probePaths(['/cron','/cron.php','/wp-cron.php','/api/cron','/jobs/run','/api/jobs/run','/scheduler/run','/tasks/run','/queue/work','/api/queue/process']);
   verdict('deep:backdoor-cron-unauth',cron.hits.filter(h=>/(ran|ok|done|processed|success|\{)/i.test(h.res.text||'')),cron.seen,'cron/job triggers unauthenticated');
   // Webhook unsigned (broader than abuse-limits single check)
@@ -1973,14 +2196,55 @@ async function deepBackdoor(ctx) {
   }
   deep('deep:backdoor-code-exec-param',execHit.length?'finding':execSeen.length?'blocked':'inconclusive',
     execSeen.length?`code/template exec marker probe: ${execSeen.join('; ')}`+(execHit.length?`; VULNERABILITY: marker evaluated via ${execHit.join(', ')}`:'; marker not evaluated'):'no parameter surface discovered');
-  // Hidden debug params
-  let hiddenHit=[];const hiddenSeen=[];
+  // Hidden debug params: differential evidence only. A 200 whose
+  // page merely contains debug/config/environment words, or that
+  // differs from the homepage by a timestamp/nonce, is not an
+  // unlock. Baseline (no parameter) and control (unknown
+  // parameter) are fetched first; a candidate must carry a strong
+  // marker absent from both, then survive a confirmation re-probe
+  // with a fresh control (rotating content cannot fake it).
+  const hiddenBaseline=await prober.probe(new URL('/', finalUrl));
+  const controlParam=`pgl_control_${crypto.randomBytes(4).toString('hex')}`;
+  const hiddenControl=await prober.probe(new URL(`/?${controlParam}=1`, finalUrl));
+  let hiddenHit=[];const hiddenSeen=[
+    `baseline GET / -> ${hiddenBaseline.status||hiddenBaseline.error}`,
+    `control GET /?${controlParam}=1 -> ${hiddenControl.status||hiddenControl.error}`,
+  ];
+  let hiddenUndecidable=isBlockResponse(hiddenBaseline)||isBlockResponse(hiddenControl)
+    ||!hiddenBaseline.status||!hiddenControl.status;
+  let hiddenExercised=0;
   for(const q of ['?debug=1','?debug=true','?test=1','?admin=1','?backdoor=1','?pgl_debug=1','?XDEBUG_SESSION_START=1']){
-    const r=await prober.probe(new URL('/'+q, finalUrl));hiddenSeen.push(`GET /${q} -> ${r.status||r.error}`);
-    if(r.status===200&&!isSoft404(r,ctx)&&/(debug|stack trace|admin dashboard|phpinfo|environment|config)/i.test(r.text||'')&&(r.text||'')!==(ctx.base&&ctx.base.text||''))hiddenHit.push(q);
+    const r=await prober.probe(new URL('/'+q, finalUrl));
+    hiddenSeen.push(`GET /${q} -> ${r.status||r.error}`);
+    if(!r.status||isBlockResponse(r)){hiddenUndecidable=true;continue;}
+    hiddenExercised+=1;
+    if(isSoft404(r,ctx))continue;
+    const verdict=assessHiddenParamProbe({baseline:hiddenBaseline,control:hiddenControl,probe:r});
+    if(verdict.undecidable)hiddenUndecidable=true;
+    if(!verdict.candidate)continue;
+    // Confirmation: marker must persist on re-probe and stay
+    // absent from a fresh control response.
+    const confirm=await prober.probe(new URL('/'+q, finalUrl));
+    const freshControl=await prober.probe(new URL(`/?${controlParam}=1`, finalUrl));
+    const confirmMarkers=hiddenParamMarkers(confirm.text)
+      .filter(m=>verdict.markers.includes(m)
+        &&!hiddenParamMarkers(freshControl.text).includes(m)
+        &&!hiddenParamMarkers(hiddenBaseline.text).includes(m));
+    hiddenSeen.push(`confirm GET /${q} -> ${confirm.status||confirm.error}, fresh control -> ${freshControl.status||freshControl.error}`);
+    if(confirm.status===200&&!isBlockResponse(confirm)&&confirmMarkers.length){
+      hiddenHit.push(`${q} (${confirmMarkers.join(', ')}; ${verdict.reason}; confirmed on re-probe)`);
+    } else {
+      hiddenSeen.push(`${q} candidate not confirmed (marker absent on re-probe or present in fresh control); not a finding`);
+    }
   }
-  // Compare against base: only finding if body differs materially and has marker
-  deep('deep:backdoor-hidden-params',hiddenHit.length?'finding':'blocked',`hidden debug parameter probe: ${hiddenSeen.join('; ')}`+(hiddenHit.length?`; VULNERABILITY: ${hiddenHit.join(', ')} unlocked debug/admin content`:'; no debug/admin unlock observed'));
+  deep('deep:backdoor-hidden-params',
+    hiddenHit.length?'finding':hiddenExercised&&!hiddenUndecidable?'blocked':'inconclusive',
+    `hidden debug parameter differential probe: ${hiddenSeen.join('; ')}`
+    +(hiddenHit.length
+      ? `; VULNERABILITY: ${hiddenHit.join('; ')} unlocked debug/admin content absent from baseline+control`
+      : hiddenExercised
+        ? '; no strong debug marker absent from baseline+control (a 200 or debug/config wording alone is not an unlock)'
+        : '; no probe exercised (rate-limit/block/no response), unlock undecidable'));
   const vcs=await probePaths(['/.git/HEAD','/.git/config','/.svn/wc.db','/.hg/hgrc','/deploy.sh','/deploy.php','/.github/workflows/deploy.yml','/Jenkinsfile','/.gitlab-ci.yml','/bitbucket-pipelines.yml','/Dockerfile','/docker-compose.yml','/.env.production']);
   verdict('deep:backdoor-vcs-deploy-leaks',vcs.hits,vcs.seen,'VCS/deploy artefacts');
   const dirs=await probePaths(['/uploads/','/upload/','/public/uploads/','/storage/','/files/','/media/','/assets/uploads/']);
@@ -2008,7 +2272,9 @@ async function deepInjection(ctx) {
     const lenDiff = Math.abs(Buffer.byteLength(res.text || '') - Buffer.byteLength(b.text || ''));
     return `status ${b.status}->${res.status}, length-diff ${lenDiff}`;
   };
-  async function runClass(id, { applicable = () => true, payloads, detect, noSurface }) {
+  async function runClass(id, {
+    applicable = () => true, payloads, detect, noSurface, ignoreBlocked = false,
+  }) {
     const picked = targets.filter(applicable);
     if (!picked.length) {
       deep(id, 'inconclusive', noSurface || 'no applicable parameter discovered');
@@ -2016,14 +2282,35 @@ async function deepInjection(ctx) {
     }
     const lines = [];
     let exercised = 0;
+    let ignoredBlocked = 0;
     let hit = false;
     await pool(picked, concurrency, async (target) => {
       let line = null;
+      // A rate-limited/blocked baseline makes any differential
+      // against it meaningless: the class was not exercised on
+      // this parameter, whatever the payloads return.
+      if (ignoreBlocked && isBlockResponse(target.baseline)) {
+        ignoredBlocked += 1;
+        lines.push(`GET ${target.url.pathname}?${target.param} -> baseline `
+          + `${target.baseline.status} rate-limit/block response ignored, not exercised`);
+        return;
+      }
       for (const payload of payloads(target)) {
         const req = typeof payload === 'string'
           ? { url: withValue(target, payload) } : payload;
         const res = await prober.probe(req.url, req.options || {});
         if (res.status === 0) continue;
+        // 429/WAF block pages are not evidence for or against
+        // the class (their bodies can carry error words): ignore
+        // them entirely instead of counting a marker or a pass.
+        if (ignoreBlocked && isBlockResponse(res)) {
+          ignoredBlocked += 1;
+          if (!line) {
+            line = `GET ${target.url.pathname}?${target.param} -> ${res.status} `
+              + 'rate-limit/block response ignored, not evidence';
+          }
+          continue;
+        }
         exercised += 1;
         const marker = detect(res, target, payload);
         if (marker) {
@@ -2031,12 +2318,15 @@ async function deepInjection(ctx) {
           line = `GET ${target.url.pathname}?${target.param} -> ${res.status}; ${marker}; ${diffNote(target, res)}`;
           break;
         }
-        if (!line) line = `GET ${target.url.pathname}?${target.param} -> ${res.status}; no marker; ${diffNote(target, res)}`;
+        line = `GET ${target.url.pathname}?${target.param} -> ${res.status}; no marker; ${diffNote(target, res)}`;
       }
       lines.push(line || `GET ${target.url.pathname}?${target.param} -> no response`);
     });
     deep(id, hit ? 'finding' : exercised ? 'blocked' : 'inconclusive',
-      `${picked.length} parameter(s)${picked[0].source === 'synthetic' ? ' (synthetic; none discovered)' : ''}: ${lines.sort().join(' | ')}`);
+      `${picked.length} parameter(s)${picked[0].source === 'synthetic' ? ' (synthetic; none discovered)' : ''}: ${lines.sort().join(' | ')}`
+      + (ignoredBlocked
+        ? `; ${ignoredBlocked} rate-limit/block response(s) ignored (not exercised, not evidence)`
+        : ''));
   }
   const sqlError = /SQLSTATE|ORA-\d{5}|PG::|sqlite3\.|You have an error in your SQL|Unclosed quotation|syntax error at or near/i;
 
@@ -2114,15 +2404,22 @@ async function deepInjection(ctx) {
     detect: (res) => (header(res, 'x-pgl-injected') ? 'injected response header present' : null),
   });
   await runClass('deep:nosql-operator', {
+    // 429/WAF block responses are ignored (not exercised, not a
+    // marker, not a pass): a block page mentioning Mongo/NoSQL,
+    // or a rate limit tripped by earlier probes, must not become
+    // a finding or a blocked verdict. All-ignored = inconclusive.
+    ignoreBlocked: true,
     payloads: (target) => {
       const u = new URL(target.url.toString());
       u.searchParams.set(`${target.param}[$gt]`, '');
       return [{ url: u }, '{"$gt":""}'];
     },
-    detect: (res, target) => (/MongoError|CastError|BSON|NoSQL/i.test(res.text || '')
-      ? 'NoSQL error marker'
-      : res.status === 500 && (target.baseline || {}).status === 200
-        ? 'operator shape caused a 500 vs 200 baseline' : null),
+    detect: (res, target) => (isBlockResponse(res) ? null
+      : /MongoError|CastError|BSON|NoSQL/i.test(res.text || '')
+        ? 'NoSQL error marker'
+        : res.status === 500 && (target.baseline || {}).status === 200
+          && !isBlockResponse(target.baseline)
+          ? 'operator shape caused a 500 vs 200 baseline' : null),
   });
   await runClass('deep:ldap-xpath', {
     payloads: () => ['*)(uid=*', "' or '1'='1"],
@@ -2259,6 +2556,174 @@ const sessionHeaders = (session) => ({
   ...(session && session.jar.size ? { cookie: jarHeader(session.jar) } : {}),
   ...(session && session.bearer ? { authorization: `Bearer ${session.bearer}` } : {}),
 });
+
+/**
+ * CSRF-enforcement probe helpers.
+ *
+ * The probe must submit otherwise-VALID form fields. Submitting blank /
+ * invalid fields (the old behaviour: only username+password filled, so
+ * a sign-up form's e-mail and retype-password stayed empty) makes a
+ * host that validates the form schema before CSRF reject BOTH the
+ * valid-token and invalid-token attempts with the same 422, and the
+ * old verdict logic read that identical pair as "token not enforced"
+ * — a false high finding on a correctly protected form.
+ *
+ * csrfProbeOverrides(form, identity) fills every field with a
+ * valid-shaped probe value: e-mail fields get a unique
+ * @example.com address, username fields a unique probe username, and
+ * every password field (including retype/confirm) the same strong
+ * probe password, so schema validation passes and the request
+ * actually reaches the CSRF check. On a sign-up-shaped form the
+ * two submissions use DIFFERENT identities, so the second is not
+ * rejected as a duplicate of the first; the
+ * invalid-token submission goes first (distinct identities on
+ * sign-up-shaped forms), so if the token is genuinely
+ * unenforced both submissions succeed, and if it is enforced the
+ * invalid one is rejected before anything is created. Note the
+ * honest side effect: on a public sign-up form the valid-token
+ * submission creates one clearly-named probe account
+ * (pangolineprobe…@example.com) on the authorised target.
+ */
+const CSRF_PROBE_PASSWORD = 'Pangoline-Probe-9x!Q';
+function csrfProbeOverrides(form, identity) {
+  const overrides = {};
+  for (const input of form.inputs) {
+    const name = input.name || '';
+    const type = (input.type || 'text').toLowerCase();
+    if (['submit', 'button', 'file', 'image', 'hidden'].includes(type)) continue;
+    if (/csrf|_token|authenticity|xsrf/i.test(name)) continue;
+    if (type === 'password' || /pass(word)?|retype|confirm/i.test(name)) {
+      overrides[name] = CSRF_PROBE_PASSWORD;
+    } else if (type === 'email' || /e-?mail/i.test(name)) {
+      overrides[name] = `pangolineprobe${identity}@example.com`;
+    } else if (/user|login|account/i.test(name)) {
+      overrides[name] = `pangolineprobe${identity}`;
+    } else if (type === 'tel' || /phone|mobile|tel/i.test(name)) {
+      overrides[name] = '9000000000';
+    } else if (type === 'url' || /url|website/i.test(name)) {
+      overrides[name] = 'https://example.com/';
+    } else if (type === 'number' || /quantity|qty|price|amount|age|count/i.test(name)) {
+      overrides[name] = input.value || '1';
+    } else if (type === 'date') {
+      overrides[name] = '2000-01-01';
+    } else if (type === 'checkbox' || type === 'radio') {
+      overrides[name] = input.value || 'on';
+    } else if (/name/i.test(name)) {
+      overrides[name] = `pangolineprobe${identity}`;
+    } else if (!input.value) {
+      overrides[name] = 'pangolineprobe';
+    }
+  }
+  return overrides;
+}
+
+/**
+ * Verdict for the CSRF pair. A 400/422 pair is form-schema validation
+ * rejecting both attempts before CSRF was reached: that is
+ * inconclusive, NEVER a finding. A finding needs positive proof the
+ * bad token was processed: both submissions succeed (2xx/3xx), or the
+ * responses are byte-identical outside the validation statuses
+ * (e.g. a login form answering the same 401 either way, meaning the
+ * credential check ran with a bad token). Blocked needs the invalid
+ * token rejected while the form's own token was not rejected the
+ * same way (both rejected = stale token, undecidable).
+ */
+function assessCsrfEnforcement(withToken, invalidToken) {
+  const rejected = (res) => [403, 419].includes(res.status)
+    || /(csrf|invalid token|token.*(invalid|missing|expired))/i.test(res.text || '');
+  const validation = (res) => [400, 422].includes(res.status);
+  const success = (res) => res.status >= 200 && res.status < 400;
+  const sameResponse = withToken.status === invalidToken.status
+    && bodyHash(withToken) === bodyHash(invalidToken);
+  if (withToken.status === 429 || invalidToken.status === 429) {
+    return { status: 'inconclusive', reason: 'rate limited (429) during probe; CSRF enforcement could not be proved either way' };
+  }
+  if (rejected(invalidToken) && rejected(withToken)) {
+    return { status: 'inconclusive', reason: 'the form token itself was also rejected (stale/rotated token), so enforcement is undecidable from this pair' };
+  }
+  if (rejected(invalidToken)) {
+    return { status: 'blocked', reason: 'the invalid token was rejected, so the token is enforced' };
+  }
+  if (validation(withToken) && validation(invalidToken)) {
+    return { status: 'inconclusive', reason: 'both submissions were rejected by form validation (400/422) before CSRF could be reached, so enforcement is undecidable from this pair — not a finding' };
+  }
+  const validationPage = (res) => res.status === 200
+    && /(invalid|error|required|already (exists|taken|registered)|must be|please (enter|fill|correct))/i.test(res.text || '');
+  if (success(withToken) && success(invalidToken)
+    && !sameResponse && (validationPage(withToken) || validationPage(invalidToken))) {
+    return { status: 'inconclusive', reason: 'both submissions returned a 200 validation/error page with different bodies, so whether CSRF was reached is undecidable from this pair — not a finding' };
+  }
+  if (success(withToken) && success(invalidToken)) {
+    return { status: 'finding', reason: 'VULNERABILITY: the state-changing submission succeeded with an invalid token just as with the form token, so the token is not enforced' };
+  }
+  if (sameResponse) {
+    return { status: 'finding', reason: 'VULNERABILITY: response identical with an invalid token, so the token is not enforced' };
+  }
+  return { status: 'inconclusive', reason: 'responses differ without a clear CSRF rejection marker' };
+}
+
+/**
+ * OSINT people-exposure evidence. Counts distinct e-mail addresses on
+ * crawled pages (same regex and threshold as before), but now records
+ * WHERE each one was seen and a redacted shape — first letter of the
+ * local part, its length, and the domain — never the full address, so
+ * a finding can be closed (placeholder/template/asset-shaped strings)
+ * or fixed (real staff addresses on named pages) on the next run.
+ * Filtering is explicit and unchanged: addresses at example.com,
+ * example.invalid or example.org, and any address whose domain part
+ * contains "pangoline" (the scanner's own probe addresses), are
+ * excluded from the count — this includes the alice/bob
+ * @example.com test accounts used in local runs. The filtered count
+ * is reported so the exclusion is visible, not silent.
+ */
+const OSINT_EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const OSINT_FILTER_RE = /@(example\.(com|invalid|org)|pangoline)/i;
+function redactEmailShape(email) {
+  const at = email.lastIndexOf('@');
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  return `${local.slice(0, 1)}***@${domain} (local part ${local.length} chars)`;
+}
+function scanOsintPeople(pages) {
+  const byEmail = new Map(); // lowercased address -> Set of page paths
+  const filtered = new Set();
+  const phones = new Set();
+  const phonePaths = new Set();
+  for (const { path: pagePath, text } of pages) {
+    for (const raw of (text || '').match(OSINT_EMAIL_RE) || []) {
+      const email = raw.toLowerCase();
+      if (OSINT_FILTER_RE.test(email)) { filtered.add(email); continue; }
+      if (!byEmail.has(email)) byEmail.set(email, new Set());
+      byEmail.get(email).add(pagePath);
+    }
+    for (const phone of (text || '').match(/(?:\+\d[\d\s-]{7,}\d|\(\d{3}\)\s?\d{3}[- ]\d{4})/g) || []) {
+      phones.add(phone);
+      phonePaths.add(pagePath);
+    }
+  }
+  const emails = [...byEmail.entries()].map(([email, paths]) => ({
+    shape: redactEmailShape(email),
+    paths: [...paths].slice(0, 4),
+    pathCount: paths.size,
+  }));
+  const finding = emails.length >= 3 || phones.size >= 2
+    || (emails.length >= 2 && phones.size >= 1);
+  const listed = emails.slice(0, 12).map((e) =>
+    `${e.shape} on ${e.paths.join(', ')}${e.pathCount > e.paths.length ? ` (+${e.pathCount - e.paths.length} more page(s))` : ''}`);
+  const evidence = `crawled pages expose ${emails.length} distinct e-mail address(es) `
+    + `and ${phones.size} phone-shaped string(s) (full values never stored); `
+    + `${filtered.size} distinct address(es) filtered out as test/placeholder `
+    + '(example.com/example.invalid/example.org or pangoline probe addresses, '
+    + 'including alice/bob @example.com test accounts); '
+    + (listed.length
+      ? `redacted shapes: ${listed.join('; ')}${emails.length > listed.length ? `; +${emails.length - listed.length} more` : ''}; `
+      : 'no unfiltered e-mail shapes; ')
+    + (phones.size ? `phone-shaped strings on ${[...phonePaths].slice(0, 4).join(', ')}; ` : '')
+    + (finding
+      ? 'VULNERABILITY SURFACE: staff contact details harvestable for phishing/credential stuffing — publish role contacts or a form instead'
+      : 'below the harvestable-staff-directory threshold');
+  return { emails, filteredCount: filtered.size, phoneCount: phones.size, finding, evidence };
+}
 
 async function deepAuth(ctx) {
   const { prober, deep, surface, at } = ctx;
@@ -2421,11 +2886,12 @@ async function deepAuth(ctx) {
       `GET ${surface.loginPage.pathname} -> ${loginRes.status}; cache-control: ${cc || '(absent)'}`);
   }
   // CSRF token enforcement: POST a form that carries a CSRF token
-  // field twice — once with the form's own token value, once with an
-  // invalid one, the rest identical. A rejection (403/419 or a CSRF
-  // marker) means the token is checked; a byte-identical response
-  // means it is not. Payment/order/delete-shaped actions are never
-  // submitted.
+  // field twice with otherwise-valid fields (see csrfProbeOverrides):
+  // invalid token first, then the form's own token, each with a
+  // distinct probe identity so a sign-up form does not reject the
+  // second as a duplicate. Payment/order/delete-shaped actions are
+  // never submitted. Verdict rules live in assessCsrfEnforcement; a
+  // 400/422 validation pair is inconclusive, never a finding.
   {
     const csrfName = /csrf|_token|authenticity|xsrf/i;
     const csrfForm = surface.forms.find((f) => f.method === 'post'
@@ -2436,36 +2902,54 @@ async function deepAuth(ctx) {
       deep('deep:csrf-enforcement', 'inconclusive',
         'no POST form with a CSRF token field discovered (token absence is covered by deep:login-csrf)');
     } else {
-      const tokenField = csrfForm.inputs.find((i) => csrfName.test(i.name));
+      // Re-fetch the form page and carry its cookies into both POSTs,
+      // like a browser: CSRF tokens are commonly bound to the session
+      // cookie set with the form, so submitting the crawled token
+      // cookieless gets even the form's own token rejected (verified
+      // on the local Gitea+Pangoline stack: cookieless valid token
+      // 403, with the form page's cookies 303). Fall back to the
+      // crawled form if the re-fetch does not yield the same form.
+      let probeForm = csrfForm;
+      let cookieHeaders = {};
+      try {
+        const pageRes = await prober.probe(csrfForm.page);
+        if (pageRes.status === 200) {
+          const fresh = extractSurface(pageRes.text, csrfForm.page).forms
+            .find((f) => f.method === 'post'
+              && f.action.pathname === csrfForm.action.pathname
+              && f.inputs.some((i) => csrfName.test(i.name)));
+          if (fresh) {
+            probeForm = fresh;
+            const jar = cookieJar([pageRes]);
+            if (jar.size) cookieHeaders = { cookie: jarHeader(jar) };
+          }
+        }
+      } catch { /* crawled form fallback */ }
+      const tokenField = probeForm.inputs.find((i) => csrfName.test(i.name));
       const tokenValue = tokenField.value || '';
-      const overrides = {};
-      const passField = csrfForm.inputs.find((i) => i.type === 'password');
-      if (passField) {
-        const userField = csrfForm.inputs.find((i) => i.type !== 'password'
-          && /user|email|login|name/i.test(i.name));
-        overrides[userField ? userField.name : 'username'] = 'pangoline-probe-nonexistent';
-        overrides[passField.name] = 'pangoline-probe-wrong-password';
-      }
-      const withToken = await submitForm(ctx, csrfForm,
-        { ...overrides, [tokenField.name]: tokenValue });
-      const invalidToken = await submitForm(ctx, csrfForm,
-        { ...overrides, [tokenField.name]: 'pangoline-invalid-csrf-token' });
-      const rejected = (res) => [403, 419].includes(res.status)
-        || /(csrf|invalid token|token.*(invalid|missing|expired)|forbidden)/i.test(res.text || '');
-      const sameResponse = withToken.status === invalidToken.status
-        && bodyHash(withToken) === bodyHash(invalidToken);
+      const probeId = crypto.randomBytes(3).toString('hex');
+      // Distinct identities only where a duplicate-identity rejection
+      // could mask the verdict (sign-up-shaped: e-mail field, retype
+      // password, or a register action). Elsewhere the same identity
+      // keeps the pair byte-comparable (e.g. login 401 vs 401).
+      const signupShaped = /(sign_up|signup|register)/i.test(csrfForm.action.pathname)
+        || probeForm.inputs.filter((i) => i.type === 'password').length > 1
+        || probeForm.inputs.some((i) => i.type === 'email' || /e-?mail/i.test(i.name));
+      const invalidToken = await submitForm(ctx, probeForm,
+        { ...csrfProbeOverrides(probeForm, signupShaped ? `${probeId}a` : probeId),
+          [tokenField.name]: 'pangoline-invalid-csrf-token' }, cookieHeaders);
+      const withToken = await submitForm(ctx, probeForm,
+        { ...csrfProbeOverrides(probeForm, signupShaped ? `${probeId}b` : probeId),
+          [tokenField.name]: tokenValue }, cookieHeaders);
+      const verdict = assessCsrfEnforcement(withToken, invalidToken);
       const weakToken = tokenValue.length < 8 || new Set(tokenValue).size < 4;
-      deep('deep:csrf-enforcement',
-        rejected(invalidToken) ? 'blocked' : sameResponse ? 'finding' : 'inconclusive',
+      deep('deep:csrf-enforcement', verdict.status,
         `POST ${csrfForm.action.pathname} with token field "${tokenField.name}" `
-        + `(${weakToken ? 'low-entropy or short token value' : `token length ${tokenValue.length}`}): `
-        + `form token -> ${withToken.status || withToken.error}, `
-        + `invalid token -> ${invalidToken.status || invalidToken.error}; `
-        + (rejected(invalidToken)
-          ? 'the invalid token was rejected, so the token is enforced'
-          : sameResponse
-            ? 'VULNERABILITY: response identical with an invalid token, so the token is not enforced'
-            : 'responses differ without a clear CSRF rejection marker'));
+        + `(${weakToken ? 'low-entropy or short token value' : `token length ${tokenValue.length}`}), `
+        + 'otherwise-valid probe fields (pangolineprobe identity' + (signupShaped ? ' per submission' : '') + ', '
+        + 'invalid token submitted first, form-page cookies carried): '
+        + `invalid token -> ${invalidToken.status || invalidToken.error}, `
+        + `form token -> ${withToken.status || withToken.error}; ${verdict.reason}`);
     }
   }
 }
@@ -3497,18 +3981,15 @@ async function deepAdvanced(ctx) {
         : 'no metadata content served through the web origin'));
   }
   {
-    const emails = new Set((pagesText.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [])
-      .map((e) => e.toLowerCase())
-      .filter((e) => !/@(example\.(com|invalid|org)|pangoline)/i.test(e)));
-    const phones = new Set(pagesText.match(/(?:\+\d[\d\s-]{7,}\d|\(\d{3}\)\s?\d{3}[- ]\d{4})/g) || []);
-    const finding = emails.size >= 3 || phones.size >= 2
-      || (emails.size >= 2 && phones.size >= 1);
+    // Per-page scan so the evidence can name the page path and a
+    // redacted shape/domain for each distinct address (full values
+    // are never stored). Same regex, filter and threshold as before;
+    // see scanOsintPeople for the explicit example.com/pangoline
+    // filtering (alice/bob @example.com test accounts included).
+    const osint = scanOsintPeople([...surface.pages.values()]
+      .map(({ url, res }) => ({ path: url.pathname, text: res.text || '' })));
     deep('deep:osint-people-exposure',
-      finding ? 'finding' : 'blocked',
-      `crawled pages expose ${emails.size} distinct e-mail address(es) and ${phones.size} phone-shaped string(s) (values not stored); `
-      + (finding
-        ? 'VULNERABILITY SURFACE: staff contact details harvestable for phishing/credential stuffing — publish role contacts or a form instead'
-        : 'below the harvestable-staff-directory threshold'));
+      osint.finding ? 'finding' : 'blocked', osint.evidence);
   }
   {
     const hostname = finalUrl.hostname.replace(/^\[|\]$/g, '');
@@ -6511,24 +6992,61 @@ function countsOf(results) {
   // engine summary rows without stats: totalChecks falls back to
   // builtInChecks and totalIsMinimum=true (honest "at least",
   // since what those engines ran was not recorded).
+  //
+  // Headline status counts are DISTINCT counts, never row counts:
+  // each checkId counts once per status (duplicate rows of the
+  // same check collapse), and an engine summary row
+  // (engine:<tool>) whose engine also emitted finding rows
+  // (engine:<tool>:<finding>) is not counted again in `finding`
+  // — the summary and its rows are the same matched outcomes.
+  // A summary-only engine (nikto/ffuf/nmap shape: finding status,
+  // no finding rows) still counts once, so its finding is not
+  // lost. Blocked/inconclusive summaries have no rows beneath
+  // them and count once per distinct engine. `listedChecks`
+  // stays the raw listed-row count; the excluded summary count
+  // is reported as `engineSummaryRowsExcluded`.
   const counts = {
     finding: 0, vulnerability: 0, blocked: 0, inconclusive: 0,
     manual: 0, libraryEvidence: 0, total: results.length,
     listedChecks: results.length, builtInChecks: 0,
     engineChecksRun: 0, engineMatched: 0, engineBlocked: 0,
+    engineSummaryRowsExcluded: 0,
     totalChecks: 0, totalIsMinimum: false,
   };
+  const enginesWithFindingRows = new Set(results
+    .filter((r) => r.status === 'finding'
+      && /^engine:[^:]+:.+/.test(String(r.checkId || '')))
+    .map((r) => String(r.checkId).split(':')[1]));
+  const seenHeadline = new Set();
+  const seenBuiltIn = new Set();
   let summaryRowsWithoutStats = 0;
   for (const r of results) {
+    const checkId = String(r.checkId || '');
+    const summaryMatch = /^engine:([^:]+)$/.exec(checkId);
     if (['finding', 'blocked', 'inconclusive', 'manual'].includes(r.status)) {
-      counts[r.status] += 1;
+      if (summaryMatch && r.status === 'finding'
+        && enginesWithFindingRows.has(summaryMatch[1])) {
+        counts.engineSummaryRowsExcluded += 1;
+      } else {
+        const key = `${r.status}|${checkId}`;
+        if (!seenHeadline.has(key)) {
+          seenHeadline.add(key);
+          counts[r.status] += 1;
+        }
+      }
     }
     if (r.level === 'library'
       || r.status === 'library_evidence' || r.status === 'library-evidence') {
-      counts.libraryEvidence += 1;
+      const key = `library|${checkId}`;
+      if (!seenHeadline.has(key)) {
+        seenHeadline.add(key);
+        counts.libraryEvidence += 1;
+      }
     }
-    const checkId = String(r.checkId || '');
-    if (!checkId.startsWith('engine:')) counts.builtInChecks += 1;
+    if (!checkId.startsWith('engine:') && !seenBuiltIn.has(checkId)) {
+      seenBuiltIn.add(checkId);
+      counts.builtInChecks += 1;
+    }
     const stats = r.engineStats;
     if (stats && typeof stats === 'object') {
       if (stats.counted && Number.isInteger(stats.run)) {
@@ -6581,6 +7099,10 @@ function buildMarkdownReport(run, results) {
     `- Manual/external, uncovered: ${counts.manual}`,
     '',
     'Total = built-in checks + counted engine templates/rules run.',
+    'Headline status counts are distinct check counts: duplicate',
+    'rows collapse, and an engine summary row is not counted again',
+    'beside its own finding rows (listed rows below may therefore',
+    'exceed the headline count).',
     'Uncounted or partial engines are excluded, so the total is a',
     'minimum when flagged "at least". Deterministic probes only',
     '(no LLM, no API key); manual/external checks are uncovered,',
@@ -6608,7 +7130,8 @@ function buildMarkdownReport(run, results) {
     if (!group.length) continue;
     const heading = { finding: 'Vulnerability found', blocked: 'Blocked',
       inconclusive: 'Inconclusive', manual: 'Manual' }[status] || status;
-    lines.push(`## ${heading} (${group.length})`, '');
+    lines.push(`## ${heading} (${counts[status]} distinct`
+      + `${group.length !== counts[status] ? `; ${group.length} listed row(s)` : ''})`, '');
     for (const r of group) {
       lines.push(`- **${r.checkId}** (${r.category}, ${r.level}, severity ${r.severity}) — ${r.title}`);
       lines.push(`  - Evidence: ${r.evidence}`);
@@ -6624,6 +7147,9 @@ module.exports = {
   BASELINE_CHECK_COUNT, FULL_EXTRA_CHECK_COUNT, DEEP_EXTRA_CHECK_COUNT,
   DEEP_CHECKS, DEEP_PHASES, SENSITIVE_PATHS,
   JS_SECRET_PATTERNS, scanJsSecrets, analyseImageBytes, scanDomXss, assessEmailAuth,
+  isBlockResponse, bodySimilarity, hiddenParamMarkers, assessHiddenParamProbe,
+  csrfProbeOverrides, assessCsrfEnforcement, scanOsintPeople, redactEmailShape,
+  panelFingerprint, assessPanelSurface,
   TAKEOVER_FINGERPRINTS, TAKEOVER_LABELS, takeoverBaseDomain,
   detectDanglingCname, checkSubdomainTakeover,
   ENGINE_TIMEOUTS_MS, ENGINE_BUDGET_DEFAULT_MS, ENGINE_RATE_LIMITS,

@@ -24,6 +24,8 @@ const {
   countNucleiTemplatesFiltered,
   scanJsSecrets, analyseImageBytes, takeoverBaseDomain, scanDomXss, assessEmailAuth,
   detectDanglingCname, checkSubdomainTakeover,
+  isBlockResponse, assessHiddenParamProbe, assessPanelSurface,
+  csrfProbeOverrides, assessCsrfEnforcement, scanOsintPeople, redactEmailShape,
 } = require('../src/security-test');
 
 const FIXTURE_SECRET = 'fixture-env-secret-value-12345';
@@ -1166,6 +1168,140 @@ test('advanced helpers: DOM-XSS scanner and SPF/DMARC assessor (vulnerable vs pr
     ['v=spf1 ~all'], ['v=DMARC1; p=quarantine']).status, 'blocked');
 });
 
+
+test('csrf-enforcement probe: valid fields, 422 pair inconclusive, unenforced still a finding', async (t) => {
+  // Sign-up-shaped form (the Gitea shape): every field gets a
+  // valid-shaped value, retype matches password, token/hidden untouched.
+  const signupForm = { inputs: [
+    { name: 'csrf_token', type: 'hidden', value: 'tok123456' },
+    { name: 'user_name', type: 'text', value: '' },
+    { name: 'email', type: 'email', value: '' },
+    { name: 'password', type: 'password', value: '' },
+    { name: 'retype', type: 'password', value: '' },
+  ] };
+  const filled = csrfProbeOverrides(signupForm, 'abc123a');
+  assert.match(filled.user_name, /^pangolineprobeabc123a$/);
+  assert.equal(filled.email, 'pangolineprobeabc123a@example.com');
+  assert.ok(filled.password.length >= 12);
+  assert.equal(filled.retype, filled.password);
+  assert.ok(!('csrf_token' in filled));
+
+  const res = (status, text = '') => ({ status, text });
+  // The exact Gitea artefact: host validation rejects both with 422
+  // before CSRF. That pair must be inconclusive, never a finding.
+  assert.equal(assessCsrfEnforcement(res(422, 'schema'), res(422, 'schema')).status,
+    'inconclusive');
+  assert.equal(assessCsrfEnforcement(res(400, 'bad'), res(422, 'schema')).status,
+    'inconclusive');
+  // Enforced (targeted Gitea proof shape): valid 303, invalid 403.
+  assert.equal(assessCsrfEnforcement(res(303), res(403, 'CSRF-TOKEN-MALFORMED')).status,
+    'blocked');
+  // Negative control: genuinely unenforced — both succeed.
+  assert.equal(assessCsrfEnforcement(res(303), res(303)).status, 'finding');
+  assert.equal(assessCsrfEnforcement(
+    res(200, 'cart updated total: 100'), res(200, 'cart updated total: 100')).status,
+    'finding');
+  // Login shape: credential check runs identically with a bad token.
+  assert.equal(assessCsrfEnforcement(
+    res(401, 'invalid credentials'), res(401, 'invalid credentials')).status, 'finding');
+  // Stale token (both rejected) and rate limiting are undecidable.
+  assert.equal(assessCsrfEnforcement(
+    res(403, 'invalid csrf token'), res(403, 'invalid csrf token')).status, 'inconclusive');
+  assert.equal(assessCsrfEnforcement(res(303), res(429)).status, 'inconclusive');
+  // 200 validation re-renders with different bodies: undecidable.
+  assert.equal(assessCsrfEnforcement(
+    res(200, 'email already taken for pangolineprobe1b'),
+    res(200, 'email already taken for pangolineprobe1a')).status, 'inconclusive');
+
+  // Live fixture pair, validation BEFORE csrf (the host shape that
+  // produced the false high): enforced variant must read blocked with
+  // valid fields, unenforced variant must still read finding.
+  for (const enforced of [true, false]) {
+    const server = http.createServer((req, resp) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const f = new URLSearchParams(body);
+        const validFields = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(f.get('email') || '')
+          && f.get('password') && f.get('password') === f.get('retype')
+          && (f.get('user_name') || '').length >= 3;
+        if (!validFields) { resp.writeHead(422); resp.end('schema validation failed'); return; }
+        if (enforced && f.get('csrf_token') !== 'fixture-token') {
+          resp.writeHead(403); resp.end('CSRF-TOKEN-MALFORMED'); return;
+        }
+        resp.writeHead(303, { location: '/welcome' }); resp.end();
+      });
+    });
+    await new Promise((done) => server.listen(0, '127.0.0.1', done));
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${server.address().port}/user/sign_up`;
+    const post = async (identity, token) => {
+      const r = await fetch(url, {
+        method: 'POST', redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          ...csrfProbeOverrides(signupForm, identity), csrf_token: token,
+        }).toString(),
+      });
+      return { status: r.status, text: await r.text() };
+    };
+    const invalid = await post('fx1a', 'pangoline-invalid-csrf-token');
+    const valid = await post('fx1b', 'fixture-token');
+    assert.equal(valid.status, 303, `valid fields must pass schema (enforced=${enforced})`);
+    assert.equal(assessCsrfEnforcement(valid, invalid).status,
+      enforced ? 'blocked' : 'finding',
+      `enforced=${enforced}: invalid=${invalid.status} valid=${valid.status}`);
+    // And the old blank-field submission really does produce 422/422
+    // on this host shape — the artefact, reproduced.
+    const blank = async (token) => {
+      const r = await fetch(url, {
+        method: 'POST', redirect: 'manual',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          user_name: 'pangoline-probe-nonexistent',
+          password: 'pangoline-probe-wrong-password', email: '', retype: '',
+          csrf_token: token,
+        }).toString(),
+      });
+      return { status: r.status, text: await r.text() };
+    };
+    assert.equal(assessCsrfEnforcement(
+      await blank('fixture-token'), await blank('bad')).status, 'inconclusive');
+  }
+});
+
+test('osint-people-exposure: redacted shape + page path evidence, example.com filtered explicitly', () => {
+  assert.equal(redactEmailShape('alice.staff@fixture-shop.test'),
+    'a***@fixture-shop.test (local part 11 chars)');
+  const scan = scanOsintPeople([
+    { path: '/', text: 'alice@example.com bob@example.com pangolineprobe1@example.com '
+      + 'alice.staff@fixture-shop.test bob.staff@fixture-shop.test' },
+    { path: '/team', text: 'carol.staff@fixture-shop.test alice.staff@fixture-shop.test' },
+    { path: '/assets', text: 'icon@2x.png logo@3x.png' },
+  ]);
+  // alice/bob @example.com test accounts are filtered, visibly counted.
+  assert.equal(scan.filteredCount, 3);
+  assert.match(scan.evidence, /filtered out as test\/placeholder/);
+  assert.match(scan.evidence, /alice\/bob @example\.com test accounts/);
+  // 3 staff + 2 asset-shaped = 5 distinct, threshold unchanged.
+  assert.equal(scan.emails.length, 5);
+  assert.equal(scan.finding, true);
+  // Evidence names redacted shape/domain + page path, never full values.
+  assert.match(scan.evidence, /a\*\*\*@fixture-shop\.test \(local part 11 chars\) on \/, \/team/);
+  assert.match(scan.evidence, /c\*\*\*@fixture-shop\.test \(local part 11 chars\) on \/team/);
+  assert.match(scan.evidence, /i\*\*\*@2x\.png \(local part 4 chars\) on \/assets/);
+  for (const full of ['alice.staff', 'bob.staff', 'carol.staff', 'alice@example.com']) {
+    assert.ok(!scan.evidence.includes(full), `full value leaked: ${full}`);
+  }
+  // Below threshold stays blocked, shapes still recorded for closure.
+  const quiet = scanOsintPeople([
+    { path: '/', text: 'alice@example.com support@fixture-shop.test' },
+  ]);
+  assert.equal(quiet.finding, false);
+  assert.equal(quiet.emails.length, 1);
+  assert.match(quiet.evidence, /s\*\*\*@fixture-shop\.test/);
+});
+
 test('deep profile: old profiles rejected; testAccounts validation (target/origin/count)', async (t) => {
   const target = await deepFixtureServer(t, { protected: true });
   const { base } = await start(t, { devMode: true });
@@ -1471,6 +1607,187 @@ test('countsOf: built-in + counted engine templates = total; minimum rules', () 
   assert.match(md, /\| Nuclei \| templates \| 12000 \| 10 \| 11990 \| completed \|/);
   assert.match(md, /\| OWASP ZAP \| rules \| not counted \| 3 \| — \|/);
   assert.match(md, /\| nikto \| templates \| not counted \| — \| — \| not run: engine absent \|/);
+});
+
+test('false-positive guards: hidden params need differential evidence, panels need distinction, block pages ignored', () => {
+  const res = (status, text, headers = {}) => ({ status, text, headers });
+  const home = res(200, '<html><body>debug config environment settings '
+    + 'for your workspace, updated 2026-12-29 10:00:00, visit 12345</body></html>');
+  const homeLater = res(200, '<html><body>debug config environment settings '
+    + 'for your workspace, updated 2026-12-29 10:05:00, visit 12399</body></html>');
+  // Ordinary debug/config/environment wording + a changed
+  // timestamp/counter on a 200 is not an unlock.
+  assert.equal(assessHiddenParamProbe(
+    { baseline: home, control: home, probe: homeLater }).candidate, false);
+  // A strong marker already on the baseline/control is page
+  // content, not a parameter unlock.
+  const docs = res(200, '<html><body>how to read a stack trace</body></html>');
+  assert.equal(assessHiddenParamProbe(
+    { baseline: docs, control: docs, probe: docs }).candidate, false);
+  const rotating = res(200, '<html><body>stack trace tips banner</body></html>');
+  assert.equal(assessHiddenParamProbe(
+    { baseline: home, control: rotating, probe: rotating }).candidate, false,
+  'marker present in control response is not differential evidence');
+  // Genuine differential: strong markers only in the probe.
+  const unlocked = assessHiddenParamProbe({
+    baseline: home, control: home,
+    probe: res(200, '<html><body>admin dashboard stack trace environment variables</body></html>'),
+  });
+  assert.equal(unlocked.candidate, true);
+  assert.ok(unlocked.markers.includes('stack trace'));
+  // Rate-limit/block answers are never candidates.
+  assert.equal(assessHiddenParamProbe({
+    baseline: home, control: home,
+    probe: res(429, 'Too Many Requests stack trace'),
+  }).candidate, false);
+  assert.equal(assessHiddenParamProbe({
+    baseline: res(429, 'Too Many Requests'), control: home,
+    probe: res(200, 'admin dashboard'),
+  }).undecidable, true);
+
+  // Panels: generic login and indistinguishable surfaces are not
+  // findings; only a distinct fingerprinted panel is.
+  const notFound = res(404, 'nope');
+  assert.equal(assessPanelSurface({
+    path: '/wp-login.php', catchAll: notFound,
+    res: res(200, '<form><input type="password">login</form>'),
+  }).kind, 'generic-login');
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: notFound,
+    res: res(200, '<form><input type="password">SSO login</form>'),
+  }).kind, 'ambiguous', 'generic auth form at a panel path proves no panel');
+  assert.equal(assessPanelSurface({
+    path: '/phpmyadmin', catchAll: notFound,
+    res: res(200, '<html><body>phpMyAdmin login password</body></html>'),
+  }).kind, 'distinct-panel');
+  const spaShell = '<html><body>app shell grafana kibana jenkins '
+    + 'marketing navigation dashboard home settings profile</body></html>';
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: res(200, spaShell), res: res(200, spaShell),
+  }).kind, 'ambiguous', 'catch-all shell mentioning a panel is not a panel');
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: notFound,
+    res: res(200, '<html><head><title>Our stack</title></head><body>'
+      + 'We monitor with Grafana dashboards and alerts for customers.</body></html>'),
+  }).kind, 'ambiguous', 'panel name in body copy alone is not a panel surface');
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: notFound,
+    res: res(200, '<html><head><title>Grafana</title></head><body>app</body></html>'),
+  }).kind, 'distinct-panel', 'panel name in title is panel context');
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: notFound, res: res(401, 'auth required'),
+  }).kind, 'gated');
+  assert.equal(assessPanelSurface({
+    path: '/grafana', catchAll: notFound, res: res(429, 'Too Many Requests'),
+  }).kind, 'blocked-response');
+
+  // Block detection: 429 always; WAF/challenge 403/503 shapes;
+  // a plain 403/500 is not a block page.
+  assert.equal(isBlockResponse(res(429, 'MongoError')), true);
+  assert.equal(isBlockResponse(res(403, 'Attention Required! Cloudflare')), true);
+  assert.equal(isBlockResponse(res(503, 'slow down', { 'retry-after': '30' })), true);
+  assert.equal(isBlockResponse(res(403, 'forbidden')), false);
+  assert.equal(isBlockResponse(res(500, 'MongoError')), false);
+  assert.equal(isBlockResponse(res(200, 'rate limit settings')), false);
+});
+
+test('countsOf headline is distinct: engine summary not double-counted beside its finding rows', () => {
+  const row = (checkId, status) => ({
+    checkId, category: 'c', title: checkId, status, severity: 'info',
+    level: checkId.startsWith('engine:') ? 'engine' : 'deep',
+    evidence: 'e', remediation: '', engineStats: null,
+  });
+  const counts = countsOf([
+    row('deep:a', 'finding'),
+    row('deep:a', 'finding'), // duplicate row collapses
+    row('deep:b', 'blocked'),
+    row('engine:nuclei', 'finding'), // summary of the rows below
+    row('engine:nuclei:tpl-1', 'finding'),
+    row('engine:nuclei:tpl-2', 'finding'),
+    row('engine:nuclei:tpl-2', 'finding'), // duplicate finding row
+    row('engine:nikto', 'finding'), // summary-only engine: counts once
+    row('engine:zap', 'inconclusive'),
+    row('engine:zap', 'inconclusive'), // duplicate summary collapses
+    row('engine:katana', 'blocked'),
+  ]);
+  assert.equal(counts.finding, 4, 'deep:a + 2 nuclei rows + nikto summary');
+  assert.equal(counts.vulnerability, 4);
+  assert.equal(counts.engineSummaryRowsExcluded, 1);
+  assert.equal(counts.blocked, 2, 'deep:b + katana summary');
+  assert.equal(counts.inconclusive, 1);
+  assert.equal(counts.builtInChecks, 2, 'distinct non-engine checkIds');
+  assert.equal(counts.listedChecks, 11, 'listed rows stay raw');
+  const md = buildMarkdownReport({
+    id: 'run-2', targetType: 'url', target: 'https://example.test',
+    profile: 'deep-deterministic', status: 'complete',
+    createdAt: '2026-12-29T00:00:00Z', completedAt: null, requestsMade: 1,
+  }, [row('engine:nuclei', 'finding'), row('engine:nuclei:tpl-1', 'finding')]);
+  assert.match(md, /Vulnerability found: 1/);
+  assert.match(md, /## Vulnerability found \(1 distinct; 2 listed row\(s\)\)/);
+});
+
+test('false-positive fixture: wording homepage, generic logins, 429 NoSQL answers are not findings', async (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  let visits = 0;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    const send = (status, text) => {
+      res.writeHead(status, { 'content-type': 'text/html' });
+      res.end(text);
+    };
+    if (url.pathname === '/') {
+      visits += 1;
+      // Debug/config/environment wording and a changing counter:
+      // the old probe called ?debug=1 an unlock on this page.
+      return send(200, '<html><body>debug config environment settings '
+        + `for your workspace, visit ${visits} `
+        + '<a href="/search?q=hello">search</a></body></html>');
+    }
+    if (url.pathname === '/search') {
+      const operator = [...url.searchParams.keys()]
+        .some((k) => k.includes('[$gt]'))
+        || (url.searchParams.get('q') || '').includes('$gt');
+      // Block page even carries a NoSQL error word: it must be
+      // ignored, not counted as a marker or as exercised.
+      if (operator) return send(429, 'Too Many Requests: MongoError rate limit');
+      return send(200, '<html><body>results</body></html>');
+    }
+    if (url.pathname === '/wp-login.php') {
+      return send(200, '<html><body><form><input name="pwd" '
+        + 'type="password">login</form></body></html>');
+    }
+    if (url.pathname === '/phpmyadmin' || url.pathname === '/phpmyadmin/') {
+      // Indistinguishable generic SSO form: no panel fingerprint.
+      return send(200, '<html><body><form><input name="pwd" '
+        + 'type="password">sign in</form></body></html>');
+    }
+    return send(404, 'nope');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((done) => {
+    server.close(done);
+    if (server.closeAllConnections) server.closeAllConnections();
+  }));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pgl-fp-home-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { results } = await runUrlSecurityTest({
+    url: `http://127.0.0.1:${server.address().port}/`,
+    allowLocal: true,
+    env: { HOME: home },
+  });
+  const hidden = byId(results, 'deep:backdoor-hidden-params');
+  assert.equal(hidden.status, 'blocked', hidden.evidence);
+  assert.match(hidden.evidence, /baseline GET \/ -> 200/);
+  assert.match(hidden.evidence, /control GET \/\?pgl_control_/);
+  const panel = byId(results, 'deep:backdoor-default-creds-surface');
+  assert.equal(panel.status, 'inconclusive', panel.evidence);
+  assert.match(panel.evidence, /default credentials NOT proven/);
+  assert.match(panel.evidence, /generic login page\(s\) at \/wp-login\.php/);
+  const nosql = byId(results, 'deep:nosql-operator');
+  assert.equal(nosql.status, 'inconclusive', nosql.evidence);
+  assert.match(nosql.evidence, /rate-limit\/block response\(s\) ignored/);
 });
 
 function fakeEngine(dir, name, body) {
